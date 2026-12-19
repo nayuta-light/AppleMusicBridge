@@ -6,10 +6,9 @@
 
 ---
 
-## ✨ 核心功能
+## 核心功能
 
 - **灰歌自动接管播放**：在网易云任意歌单播放灰歌时，自动按「歌名 + 歌手 + 专辑 + 时长」在 Apple Music 曲库中匹配原版音频播放；支持在设置页手动切换并记忆候选版本，未收录时自动回退原有解灰音源。
-- **任意地区自动锁定与记忆**：首次未登录默认打开 `/us/home`（避免被 GeoIP 自动跳去国区），登录后自动调用 `/v1/me/storefront` 识别并记住账号真实地区（`webview-data/storefront.txt`），后续启动一步直达账号所属曲库。
 - **搜索页直搜 Apple Music 曲库**：在网易云顶部搜索页自动展示 Apple Music 直搜卡片，支持搜索网易云完全没有的曲目并一键收藏到 Apple Music 资料库。
 - **「我喜欢的音乐」时间轴混排 & 红心联动**：收藏的 AM 歌曲带红色 `AM` 标签，按收藏时间混排显示在网易云「我喜欢的音乐」歌单中；左下角控制栏红心与全屏歌词页红心统一联动。
 - **完整控制栏 / 全屏 / 桌面歌词 / 任务栏联动**：支持进度拖拽快进、快捷键（`Space` / `Ctrl+←/→` / 媒体键）、混合随机播放（网易云 + AM 一起洗牌）、原生桌面歌词与任务栏缩略图控制。
@@ -19,7 +18,7 @@
 
 ---
 
-## 📦 环境要求
+## 环境要求
 
 1. **系统**：Windows 10 / Windows 11（64 位），已安装 Microsoft Edge **WebView2 Runtime**（系统默认自带）。
 2. **网易云音乐 PC 客户端**：建议 **2.10.x** 版本，并已安装 **BetterNCM**。
@@ -33,7 +32,7 @@
 
 ---
 
-## 🚀 安装方式
+## 安装方式
 
 ### 方式 A：BetterNCM Plugin Market（推荐）
 在网易云音乐顶部打开 BetterNCM 插件商店，搜索 **`AppleMusicBridge`** 点击安装并重启/按 `Ctrl + R` 重载即可（插件内自带由 GitHub Actions 自动编译的 `bridge/AppleMusicBridge.exe`，开箱即用）。
@@ -65,10 +64,10 @@ dotnet build AppleMusicBridge.csproj -c Release
 
 ## ❓ 常见问题
 
-- **更新后没生效？** 在网易云主窗口按 `Ctrl + R` 热重载即可。
+- **更新后没生效？** 重载网易云即可。
 - **提示桥接服务未连接？** 确认已安装 `.NET 10 Desktop Runtime` 与 `ASP.NET Core Runtime 10`，或点击设置页中的 **「重启桥接服务」**。
 - **排查状态**：浏览器访问 `http://127.0.0.1:19688/health` 或 `http://127.0.0.1:19688/debug`（正常应为 `ready: true, authorized: true, previewOnly: false, widevine: "ok"`）。
-- **反馈问题**：请到 [GitHub Issues](https://github.com/nayuta-light/AppleMusicBridge/issues) 提交并附上 `/debug` 截图（注意不要泄露个人账号信息）。
+- **反馈问题**：请到 [GitHub Issues](https://github.com/nayuta-light/AppleMusicBridge/issues) 提交并附上 `/debug` 截图
 
 ---
 
