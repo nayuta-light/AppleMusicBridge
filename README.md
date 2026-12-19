@@ -52,7 +52,7 @@ dotnet build AppleMusicBridge.csproj -c Release
 
 ---
 
-## 🔐 首次登录
+## 首次登录
 
 1. 打开网易云音乐 → **BetterNCM 插件设置** → **`AppleMusicBridge`**。
 2. 点击 **「打开 Apple Music 窗口（登录 / 手动控制）」**。
@@ -62,7 +62,7 @@ dotnet build AppleMusicBridge.csproj -c Release
 
 ---
 
-## ❓ 常见问题
+## 常见问题
 
 - **更新后没生效？** 重载网易云即可。
 - **提示桥接服务未连接？** 确认已安装 `.NET 10 Desktop Runtime` 与 `ASP.NET Core Runtime 10`，或点击设置页中的 **「重启桥接服务」**。
