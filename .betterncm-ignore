@@ -1,0 +1,14 @@
+.git/
+.github/
+bin/
+obj/
+docs/
+webview-data/
+*.cs
+*.csproj
+*.pdb
+*.xml
+README.md
+LICENSE
+.gitignore
+.betterncm-ignore

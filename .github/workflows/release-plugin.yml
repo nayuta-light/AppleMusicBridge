@@ -1,0 +1,90 @@
+name: Build & Publish BetterNCM Plugin
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Validate plugin JavaScript syntax
+        shell: pwsh
+        run: node --check plugin/index.js
+
+      - name: Build AppleMusicBridge (Release)
+        shell: pwsh
+        run: dotnet build AppleMusicBridge.csproj -c Release
+
+      - name: Stage plugin release directory
+        shell: pwsh
+        run: |
+          $dist = "release_dist"
+          if (Test-Path $dist) { Remove-Item $dist -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path "$dist/bridge" | Out-Null
+
+          Copy-Item "plugin/manifest.json" "$dist/manifest.json" -Force
+          Copy-Item "plugin/index.js" "$dist/index.js" -Force
+          Copy-Item "plugin/preview.jpg" "$dist/preview.jpg" -Force
+
+          Get-ChildItem "bin/Release/net10.0-windows" -Exclude "*.pdb","*.xml","webview-data" |
+            Copy-Item -Destination "$dist/bridge" -Recurse -Force
+
+          # Ensure UTF-8 without BOM for plugin files
+          foreach ($f in @("$dist/manifest.json", "$dist/index.js")) {
+            $b = [System.IO.File]::ReadAllBytes($f)
+            if ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) {
+              [System.IO.File]::WriteAllBytes($f, $b[3..($b.Length - 1)])
+            }
+          }
+
+          Write-Output "Staged files:"
+          Get-ChildItem $dist -Recurse -File | ForEach-Object { $_.FullName }
+
+      - name: Publish clean bundle to release branch
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $repo = $env:GITHUB_REPOSITORY
+          $sha  = $env:GITHUB_SHA
+          $orig = (Get-Location).Path
+          $dist = Join-Path $orig "release_dist"
+
+          Push-Location $dist
+          git init -b release
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore: build release bundle from $sha"
+          git remote add origin "https://x-access-token:$($env:GITHUB_TOKEN)@github.com/$repo.git"
+          git push --force origin release
+          Pop-Location
+
+      - name: Pack and upload GitHub Release asset on tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $pkg = "AppleMusicBridge.plugin"
+          if (Test-Path $pkg) { Remove-Item $pkg -Force }
+          Compress-Archive -Path "release_dist/*" -DestinationPath "AppleMusicBridge.zip" -Force
+          Move-Item "AppleMusicBridge.zip" $pkg -Force
+          gh release create $tag $pkg --title "AppleMusicBridge $tag" --generate-notes
