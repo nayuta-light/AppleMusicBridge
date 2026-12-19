@@ -74,6 +74,7 @@
     const STORAGE_MIX_PROB = "amBridge.mixProb";
     const STORAGE_MIX_ONLY_RANDOM = "amBridge.mixOnlyRandom";
     const STORAGE_MIX_COOLDOWN = "amBridge.mixCooldown";
+    const STORAGE_VOLUME_SCALE = "amBridge.volumeScale";
 
     let amShuffleBag = [];
     let lastMixedAmId = null;
@@ -1304,6 +1305,15 @@
             body.am-no-comments .g-singlec-ct {
                 overflow-y: hidden !important;
             }
+            body.am-direct-active .m-pinfo [data-am-hidden="1"] {
+                display: none !important;
+            }
+            .m-pinfo .am-pinfo-mirror {
+                pointer-events: none !important;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
         `;
         (document.head || document.documentElement).appendChild(style);
     };
@@ -1311,6 +1321,9 @@
     const restoreNativePlayerDom = (restoreContent = true) => {
         try {
             document.body.classList.remove("am-no-comments");
+            document.body.classList.remove("am-direct-active");
+            document.querySelectorAll(".am-pinfo-mirror").forEach((n) => n.remove());
+            document.querySelectorAll("[data-am-hidden]").forEach((el) => el.removeAttribute("data-am-hidden"));
             document.querySelectorAll("[data-am-loved]").forEach((el) => {
                 el.removeAttribute("data-am-loved");
                 if ("amOrigTitle" in el.dataset) {
@@ -1358,10 +1371,70 @@
         }
     };
 
+    const findPinfoTitleAndArtist = (pinfo) => {
+        const jTitles = Array.from(pinfo.querySelectorAll(".j-title:not(.am-pinfo-mirror)"));
+        const titleEl =
+            jTitles[0] ||
+            pinfo.querySelector("h3 .title:not(.am-pinfo-mirror), .title:not(.am-pinfo-mirror)") ||
+            null;
+        let artistEl = null;
+        if (jTitles.length >= 2) {
+            artistEl = jTitles[jTitles.length - 1];
+        } else {
+            const artistCandidate =
+                pinfo.querySelector(".j-title:not(.am-pinfo-mirror):last-child .artist")?.closest?.(".j-title:not(.am-pinfo-mirror)") ||
+                pinfo.querySelector(".bar .sub:not(.am-pinfo-mirror)") ||
+                pinfo.querySelector(".info .sub:not(.am-pinfo-mirror)") ||
+                pinfo.querySelector(".author:not(.am-pinfo-mirror)") ||
+                pinfo.querySelector(".j-artist:not(.am-pinfo-mirror)") ||
+                pinfo.querySelector(".artist:not(.am-pinfo-mirror)") ||
+                null;
+            if (artistCandidate && artistCandidate !== titleEl && !titleEl?.contains(artistCandidate)) {
+                artistEl = artistCandidate;
+            } else if (titleEl?.parentElement) {
+                artistEl = Array.from(titleEl.parentElement.children).find(
+                    (ch) =>
+                        ch !== titleEl &&
+                        !ch.contains(titleEl) &&
+                        !ch.classList.contains("am-pinfo-mirror") &&
+                        !ch.matches(".btns, .cover")
+                ) || null;
+            }
+        }
+        return { titleEl, artistEl };
+    };
+
+    const syncPinfoMirror = (origEl, role, text) => {
+        if (!origEl || !origEl.parentElement) return;
+        if (origEl.getAttribute("data-am-hidden") !== "1") {
+            origEl.setAttribute("data-am-hidden", "1");
+        }
+        let mirror = origEl.parentElement.querySelector(`.am-pinfo-mirror[data-am-role="${role}"]`);
+        if (!mirror) {
+            mirror = document.createElement(origEl.tagName || "div");
+            mirror.className = `${origEl.className || ""} am-pinfo-mirror`.trim();
+            mirror.dataset.amRole = role;
+            if (role === "artist") {
+                const span = document.createElement("span");
+                span.className = "artist";
+                mirror.appendChild(span);
+            }
+            origEl.after(mirror);
+        }
+        const target = role === "artist" ? (mirror.querySelector(".artist") || mirror) : mirror;
+        if (target.textContent !== text) {
+            target.textContent = text;
+        }
+        if (mirror.getAttribute("title") !== text) {
+            mirror.setAttribute("title", text);
+        }
+    };
+
     const syncNativePlayerDom = () => {
         if (!directAmActive || !directTrack) return;
         ensureAmBridgeStyles();
         document.body.classList.add("am-no-comments");
+        document.body.classList.add("am-direct-active");
         document.body.classList.remove("mq-playing-scroll");
         try {
             const sc = document.querySelector(".g-singlec-ct");
@@ -1385,36 +1458,12 @@
                         coverImg.setAttribute("src", directTrack.artworkUrl);
                     }
                 }
-                const titleEl = pinfo.querySelector(".j-title");
+                const { titleEl, artistEl } = findPinfoTitleAndArtist(pinfo);
                 if (titleEl) {
-                    saveDomSnap(titleEl);
-                    titleEl.dataset.amMode = "html";
-                    const wantTitle = `${directTrack.name || ""}`;
-                    if (titleEl.textContent !== wantTitle) {
-                        titleEl.textContent = wantTitle;
-                    }
-                    if (titleEl.getAttribute("title") !== wantTitle) {
-                        titleEl.setAttribute("title", wantTitle);
-                    }
+                    syncPinfoMirror(titleEl, "title", `${directTrack.name || ""}`);
                 }
-                const artistEl =
-                    pinfo.querySelector(".bar .sub") ||
-                    pinfo.querySelector(".info .sub") ||
-                    pinfo.querySelector(".author") ||
-                    pinfo.querySelector(".artist") ||
-                    pinfo.querySelector(".j-artist") ||
-                    (titleEl?.parentElement
-                        ? Array.from(titleEl.parentElement.children).find(
-                            (ch) => ch !== titleEl && !ch.contains(titleEl) && !ch.matches(".btns, .cover")
-                        )
-                        : null);
                 if (artistEl) {
-                    saveDomSnap(artistEl);
-                    artistEl.dataset.amMode = "html";
-                    const wantArtist = directTrack.artistName || "Apple Music";
-                    if (artistEl.textContent !== wantArtist) {
-                        artistEl.textContent = wantArtist;
-                    }
+                    syncPinfoMirror(artistEl, "artist", directTrack.artistName || "Apple Music");
                 }
             }
 
@@ -1725,6 +1774,27 @@
     const setMixOnlyRandom = (v) => {
         localStorage.setItem(STORAGE_MIX_ONLY_RANDOM, v ? "true" : "false");
         notifyConfigUI();
+    };
+
+    const getAmVolumeScale = () => {
+        const raw = localStorage.getItem(STORAGE_VOLUME_SCALE);
+        if (raw === null || raw === "") return 0.65;
+        const n = Number(raw);
+        if (!Number.isFinite(n)) return 0.65;
+        return Math.max(0.25, Math.min(1.0, Math.round(n * 100) / 100));
+    };
+
+    const getEffectiveAmVolume = (baseVol = savedVolume) => {
+        const base = Math.max(0, Math.min(1, Number(baseVol || 0)));
+        return Math.max(0, Math.min(1, base * getAmVolumeScale()));
+    };
+
+    const applyAmVolumeScale = (v, rerender = true) => {
+        const n = Number(v);
+        const clamped = Number.isFinite(n) ? Math.max(0.25, Math.min(1.0, Math.round(n * 100) / 100)) : 0.65;
+        localStorage.setItem(STORAGE_VOLUME_SCALE, String(clamped));
+        sendCmd({ action: "volume", volume: getEffectiveAmVolume() });
+        if (rerender) notifyConfigUI();
     };
 
     const popRandomAmFavorite = () => {
@@ -2410,20 +2480,6 @@
                             coverImg.setAttribute("src", `orpheus://cache/?${picUrl}?param=64y64`);
                         }
                     }
-                    const titleEl = pinfo.querySelector(".j-title");
-                    if (titleEl && titleEl.textContent !== songName) {
-                        titleEl.textContent = songName;
-                        titleEl.setAttribute("title", songName);
-                    }
-                    const artistEl =
-                        pinfo.querySelector(".bar .sub") ||
-                        pinfo.querySelector(".info .sub") ||
-                        pinfo.querySelector(".author") ||
-                        pinfo.querySelector(".artist") ||
-                        pinfo.querySelector(".j-artist");
-                    if (artistEl && artists && artistEl.textContent !== artists) {
-                        artistEl.textContent = artists;
-                    }
                 }
 
                 const timeAll = document.querySelector("#main-player time.all");
@@ -2886,7 +2942,7 @@
         ws.onopen = () => {
             wsConnected = true;
             sendCmd({ action: "getStatus" });
-            sendCmd({ action: "volume", volume: savedVolume });
+            sendCmd({ action: "volume", volume: getEffectiveAmVolume() });
             notifyConfigUI();
         };
 
@@ -3558,7 +3614,7 @@
         if (name === "audioplayer.setVolume") {
             const vol = Number(args?.[2] ?? 0.8);
             savedVolume = vol;
-            sendCmd({ action: "volume", volume: vol });
+            sendCmd({ action: "volume", volume: getEffectiveAmVolume(vol) });
             if (amActive || directAmActive) {
                 if (typeof callback === "function") callback(true);
                 emit("audioplayer.onVolume", currentAudioId[0], "", 0, vol);
@@ -4300,7 +4356,8 @@
                         mixShuffle: isMixShuffleEnabled(),
                         mixOnlyRandom: isMixOnlyRandom(),
                         mixProb: getMixProbSetting(),
-                        mixCooldown: getMixCooldown()
+                        mixCooldown: getMixCooldown(),
+                        amVolumeScale: getAmVolumeScale()
                     };
                     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
                     const url = URL.createObjectURL(blob);
@@ -4355,6 +4412,7 @@
                         if (typeof data.mixOnlyRandom === "boolean") localStorage.setItem(STORAGE_MIX_ONLY_RANDOM, data.mixOnlyRandom ? "true" : "false");
                         if (data.mixProb !== undefined) localStorage.setItem(STORAGE_MIX_PROB, String(data.mixProb));
                         if (data.mixCooldown !== undefined) localStorage.setItem(STORAGE_MIX_COOLDOWN, String(Math.max(0, Math.min(10, Math.floor(Number(data.mixCooldown) || 0)))));
+                        if (data.amVolumeScale !== undefined) applyAmVolumeScale(Number(data.amVolumeScale), false);
                         injectAmFavoritesIntoLikedPlaylist(true);
                         renderSearchCard();
                         notifyConfigUI();
@@ -4365,6 +4423,64 @@
                 inp.click();
             }));
             root.appendChild(btnRow);
+
+            const volBox = document.createElement("div");
+            volBox.style.cssText = "margin-bottom:12px;padding:10px 12px;border-radius:8px;background:rgba(128,128,128,0.1);display:flex;flex-direction:column;gap:8px;";
+            const volTitle = document.createElement("div");
+            volTitle.style.cssText = "font-weight:600;font-size:12px;";
+            volTitle.textContent = "音量平衡（调节 Apple Music 相对网易云的响度，默认 65%）";
+            volBox.appendChild(volTitle);
+
+            const curScale = getAmVolumeScale();
+            const volSliderRow = document.createElement("div");
+            volSliderRow.style.cssText = "display:flex;align-items:center;gap:10px;font-size:12px;";
+            const volSlider = document.createElement("input");
+            volSlider.type = "range";
+            volSlider.min = "25";
+            volSlider.max = "100";
+            volSlider.step = "1";
+            volSlider.value = String(Math.round(curScale * 100));
+            volSlider.style.cssText = "flex:1;accent-color:#fa243c;cursor:pointer;";
+            const volLabel = document.createElement("span");
+            volLabel.style.cssText = "min-width:190px;text-align:right;opacity:0.88;";
+            const updateVolLabel = (pct) => {
+                const effPct = Math.round(Math.max(0, Math.min(1, Number(savedVolume || 0) * (pct / 100))) * 100);
+                volLabel.textContent = `当前比例：${pct}%（实际 AM 音量 ${effPct}%）`;
+            };
+            updateVolLabel(Math.round(curScale * 100));
+            volSlider.oninput = () => {
+                const pct = Number(volSlider.value);
+                updateVolLabel(pct);
+                applyAmVolumeScale(pct / 100, false);
+            };
+            volSlider.onchange = () => {
+                applyAmVolumeScale(Number(volSlider.value) / 100, true);
+            };
+            volSliderRow.appendChild(volSlider);
+            volSliderRow.appendChild(volLabel);
+            volBox.appendChild(volSliderRow);
+
+            const volPresetRow = document.createElement("div");
+            volPresetRow.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;";
+            const volPresetLabel = document.createElement("span");
+            volPresetLabel.textContent = "快捷预设：";
+            volPresetRow.appendChild(volPresetLabel);
+            for (const preset of [
+                { v: 0.5, label: "50%" },
+                { v: 0.65, label: "65% (默认)" },
+                { v: 0.75, label: "75%" },
+                { v: 0.85, label: "85%" },
+                { v: 1.0, label: "100% (原始)" }
+            ]) {
+                const pb = document.createElement("button");
+                pb.textContent = preset.label;
+                const active = Math.abs(curScale - preset.v) < 0.01;
+                pb.style.cssText = `padding:2px 8px;border-radius:999px;border:1px solid ${active ? "#fa243c" : "rgba(128,128,128,0.35)"};background:${active ? "#fa243c" : "transparent"};color:${active ? "#fff" : "inherit"};cursor:pointer;font-size:11px;`;
+                pb.onclick = () => applyAmVolumeScale(preset.v, true);
+                volPresetRow.appendChild(pb);
+            }
+            volBox.appendChild(volPresetRow);
+            root.appendChild(volBox);
 
             const mixBox = document.createElement("div");
             mixBox.style.cssText = "margin-bottom:12px;padding:10px 12px;border-radius:8px;background:rgba(128,128,128,0.1);display:flex;flex-direction:column;gap:8px;";
