@@ -12,9 +12,7 @@
   "betterncm_version": ">=1.0.0",
   "ncm3-compatible": false,
   "loadAfter": [
-    "LibFrontendPlay",
-    "RevivedUnblockInstaller"
-  ],
+    "LibFrontendPlay"  ],
   "injects": {
     "Main": [
       {
