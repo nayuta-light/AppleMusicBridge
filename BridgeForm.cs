@@ -33,6 +33,36 @@ public sealed class BridgeForm : Form
     private int _wsDisconnectSeq;
     private bool _exiting;
     private string _userDataFolder = "";
+    private string _savedStorefront = "us";
+    private DateTime _lastAutoRecoverUtc = DateTime.MinValue;
+
+    private string GetHomeUrl() =>
+        $"https://beta.music.apple.com/{(IsValidStorefront(_savedStorefront) ? _savedStorefront : "us")}/home";
+
+    private static bool IsAppleAuthHost(string host)
+    {
+        return host.Equals("idmsa.apple.com", StringComparison.OrdinalIgnoreCase) ||
+               host.Equals("appleid.apple.com", StringComparison.OrdinalIgnoreCase) ||
+               host.Equals("auth.apple.com", StringComparison.OrdinalIgnoreCase) ||
+               host.Equals("signin.apple.com", StringComparison.OrdinalIgnoreCase) ||
+               host.Equals("gsa.apple.com", StringComparison.OrdinalIgnoreCase) ||
+               host.Equals("iforgot.apple.com", StringComparison.OrdinalIgnoreCase) ||
+               host.Equals("account.apple.com", StringComparison.OrdinalIgnoreCase) ||
+               host.Equals("appleid.cdn-apple.com", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsMusicHost(string host)
+    {
+        return host.Equals("music.apple.com", StringComparison.OrdinalIgnoreCase) ||
+               host.EndsWith(".music.apple.com", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsAllowedNavigationUri(Uri uri)
+    {
+        return uri.Scheme.Equals("about", StringComparison.OrdinalIgnoreCase) ||
+               IsMusicHost(uri.Host) ||
+               IsAppleAuthHost(uri.Host);
+    }
 
     public bool Ready { get; private set; }
     public bool Authorized { get; private set; }
@@ -95,7 +125,16 @@ public sealed class BridgeForm : Form
         };
         btnReload.Click += (_, _) =>
         {
-            _webView?.CoreWebView2?.Reload();
+            var core = _webView?.CoreWebView2;
+            if (core == null) return;
+            if (!Uri.TryCreate(core.Source, UriKind.Absolute, out var srcUri) || !IsMusicHost(srcUri.Host))
+            {
+                core.Navigate(GetHomeUrl());
+            }
+            else
+            {
+                core.Reload();
+            }
         };
 
         var btnExit = new Button
@@ -191,8 +230,8 @@ public sealed class BridgeForm : Form
         {
             _userDataFolder = ResolveUserDataFolder();
             Directory.CreateDirectory(_userDataFolder);
-            var initialSf = LoadSavedStorefront(_userDataFolder);
-            Storefront = initialSf;
+            _savedStorefront = LoadSavedStorefront(_userDataFolder);
+            Storefront = _savedStorefront;
             var options = new CoreWebView2EnvironmentOptions("--autoplay-policy=no-user-gesture-required");
             var env = await CoreWebView2Environment.CreateAsync(null, _userDataFolder, options);
 
@@ -207,10 +246,63 @@ public sealed class BridgeForm : Form
                     ev.State = CoreWebView2PermissionState.Allow;
                 }
             };
+            core.NavigationStarting += (_, ev) =>
+            {
+                if (!Uri.TryCreate(ev.Uri, UriKind.Absolute, out var uri)) return;
+                if (!uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+                    !uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                {
+                    return;
+                }
+                if (!IsAllowedNavigationUri(uri))
+                {
+                    ev.Cancel = true;
+                    UpdateStatusLabel($"已拦截外部页面跳转: {uri.Host}");
+                    return;
+                }
+                if (IsMusicHost(uri.Host) && IsValidStorefront(_savedStorefront) &&
+                    !_savedStorefront.Equals("cn", StringComparison.OrdinalIgnoreCase))
+                {
+                    var seg = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+                    if (seg != null && seg.Equals("cn", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ev.Cancel = true;
+                        UpdateStatusLabel($"已阻止跳回国区，返回 {_savedStorefront}");
+                        core.Navigate(GetHomeUrl());
+                    }
+                }
+            };
+            core.NewWindowRequested += (_, ev) =>
+            {
+                if (Uri.TryCreate(ev.Uri, UriKind.Absolute, out var uri) && !IsAllowedNavigationUri(uri))
+                {
+                    ev.Handled = true;
+                }
+            };
+            core.NavigationCompleted += (_, _) =>
+            {
+                if (!Uri.TryCreate(core.Source, UriKind.Absolute, out var srcUri)) return;
+                if (!IsMusicHost(srcUri.Host) && !IsAppleAuthHost(srcUri.Host))
+                {
+                    Ready = false;
+                    BroadcastWs(JsonSerializer.Serialize(new
+                    {
+                        @event = "status",
+                        ready = false,
+                        authorized = Authorized,
+                        storefront = Storefront
+                    }));
+                    if ((DateTime.UtcNow - _lastAutoRecoverUtc).TotalSeconds > 5)
+                    {
+                        _lastAutoRecoverUtc = DateTime.UtcNow;
+                        core.Navigate(GetHomeUrl());
+                    }
+                }
+            };
             core.WebMessageReceived += OnCoreWebMessageReceived;
 
             await core.AddScriptToExecuteOnDocumentCreatedAsync(BridgeScript.Js);
-            core.Navigate($"https://beta.music.apple.com/{initialSf}/home");
+            core.Navigate(GetHomeUrl());
         }
         catch (Exception ex)
         {
@@ -517,9 +609,11 @@ public sealed class BridgeForm : Form
                     {
                         Storefront = sfStr;
                     }
-                    if (Authorized && IsValidStorefront(Storefront))
+                    var sfVerified = root.TryGetProperty("storefrontVerified", out var sv) && sv.ValueKind == JsonValueKind.True;
+                    if (Authorized && sfVerified && IsValidStorefront(Storefront))
                     {
-                        SaveStorefront(_userDataFolder, Storefront);
+                        _savedStorefront = Storefront.ToLowerInvariant();
+                        SaveStorefront(_userDataFolder, _savedStorefront);
                     }
                     UpdateStatusLabel($"状态: {(Ready ? "MusicKit 就绪" : "加载中")} | {(Authorized ? "已登录 Apple Music" : "未登录 Apple Music")} | 地区: {Storefront}");
                 }

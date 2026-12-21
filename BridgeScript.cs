@@ -119,8 +119,9 @@ public static class BridgeScript
         storefrontFetched = true;
         sendStatus();
         const urlSf = (location.pathname || '').split('/').filter(Boolean)[0]?.toLowerCase();
-        if (urlSf !== accountStorefront && sessionStorage.getItem('__amBridgeSfRedirect') !== accountStorefront) {
-          sessionStorage.setItem('__amBridgeSfRedirect', accountStorefront);
+        const lastRedirectAt = Number(sessionStorage.getItem('__amBridgeSfRedirectAt') || 0);
+        if (urlSf !== accountStorefront && Date.now() - lastRedirectAt > 15000) {
+          sessionStorage.setItem('__amBridgeSfRedirectAt', String(Date.now()));
           location.href = 'https://beta.music.apple.com/' + accountStorefront + '/home';
           return;
         }
@@ -148,14 +149,15 @@ public static class BridgeScript
 
   const sendStatus = () => {
     if (!music) {
-      post({ event: 'status', ready: false, authorized: false, storefront: 'us' });
+      post({ event: 'status', ready: false, authorized: false, storefront: 'us', storefrontVerified: false });
       return;
     }
     post({
       event: 'status',
       ready: true,
       authorized: !!music.isAuthorized,
-      storefront: getStorefront(music)
+      storefront: getStorefront(music),
+      storefrontVerified: storefrontFetched
     });
   };
 
@@ -1050,6 +1052,19 @@ public static class BridgeScript
       }
     } catch {}
   }, 700);
+
+  setInterval(() => {
+    try {
+      if (music?.isAuthorized && storefrontFetched && accountStorefront && accountStorefront !== 'cn') {
+        const urlSf = (location.pathname || '').split('/').filter(Boolean)[0]?.toLowerCase();
+        const lastRedirectAt = Number(sessionStorage.getItem('__amBridgeSfRedirectAt') || 0);
+        if (urlSf === 'cn' && Date.now() - lastRedirectAt > 15000) {
+          sessionStorage.setItem('__amBridgeSfRedirectAt', String(Date.now()));
+          location.href = 'https://beta.music.apple.com/' + accountStorefront + '/home';
+        }
+      }
+    } catch {}
+  }, 4000);
 })();
 """;
 }
