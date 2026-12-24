@@ -114,10 +114,15 @@
     let activeSearchReqId = 0;
     let lastSearchTerm = "";
     let catalogSearchResults = [];
+    let catalogSearchArtists = [];
+    let catalogSearchAlbums = [];
     let catalogSearching = false;
     let catalogSearchError = null;
     let searchDebounceTimer = null;
-    let searchCardTab = "results";
+    let searchCardTab = "songs";
+    let searchDetailStack = [];
+    const artistDetailCache = new Map();
+    const albumDetailCache = new Map();
     let searchCardCollapsed = false;
 
     let currentAudioId = ["", ""];
@@ -136,6 +141,12 @@
     let currentTrackInfo = null;
     let currentSearchResults = [];
     let chosenTrackId = null;
+    let standaloneGreyContext = null;
+    let standaloneMatchReqSeq = 0;
+    let activeStandaloneMatchReqId = 0;
+    const pendingStandaloneMatches = new Map();
+    let cachedLikedRowProto = null;
+    let cachedLikedColOffsets = null;
     let configListeners = new Set();
     let pendingSeekTarget = null;
     let pendingSeekUntil = 0;
@@ -395,6 +406,7 @@
     };
 
     const buildPlayActionCmd = () => {
+        const effVol = getEffectiveAmVolume();
         if (directAmActive && directTrack && directTrack.id) {
             return {
                 action: "play",
@@ -405,7 +417,8 @@
                 durationSec: directTrack.durationSec,
                 artworkUrl: directTrack.artworkUrl,
                 artworkLargeUrl: directTrack.artworkLargeUrl,
-                resumeTime: getInterpolatedAmTime() || directCurrentTime || 0
+                resumeTime: getInterpolatedAmTime() || directCurrentTime || 0,
+                volume: effVol
             };
         }
         if (amActive && activeNcmSongId && currentTrackInfo?.trackId) {
@@ -417,10 +430,11 @@
                 name: activeSongMeta?.name || currentTrackInfo.trackName || "",
                 artists: activeSongMeta?.artists || (currentTrackInfo.artistName ? [currentTrackInfo.artistName] : []),
                 durationSec: lastDuration || activeDurationSec || 0,
-                resumeTime: getInterpolatedAmTime() || lastCurrentTime || 0
+                resumeTime: getInterpolatedAmTime() || lastCurrentTime || 0,
+                volume: effVol
             };
         }
-        return { action: "play" };
+        return { action: "play", volume: effVol };
     };
 
     const amProxyPlayer = {
@@ -962,9 +976,18 @@
             if (!res.ok) return null;
             const data = await res.json();
             if (data && data.ok) {
-                if (lyricEnrichCache.size > 120) lyricEnrichCache.clear();
-                lyricEnrichCache.set(key, data);
-                return data;
+                const hasData = !!(
+                    data.hasData ||
+                    (Array.isArray(data.krcLines) && data.krcLines.length > 0) ||
+                    (typeof data.ncmLrc === "string" && data.ncmLrc.trim()) ||
+                    (typeof data.ncmTlyric === "string" && data.ncmTlyric.trim()) ||
+                    (typeof data.ncmRomalrc === "string" && data.ncmRomalrc.trim())
+                );
+                if (hasData) {
+                    if (lyricEnrichCache.size > 120) lyricEnrichCache.clear();
+                    lyricEnrichCache.set(key, data);
+                }
+                return hasData ? data : null;
             }
         } catch {}
         return null;
@@ -1313,6 +1336,42 @@
                 overflow: hidden;
                 text-overflow: ellipsis;
                 white-space: nowrap;
+            }
+            #am-context-menu {
+                position: fixed;
+                z-index: 999999;
+                min-width: 172px;
+                padding: 4px;
+                border-radius: 8px;
+                background: rgba(34, 34, 40, 0.96);
+                color: #f2f2f5;
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                box-shadow: 0 8px 26px rgba(0, 0, 0, 0.42);
+                backdrop-filter: blur(14px);
+                font-size: 12px;
+                line-height: 1.4;
+                user-select: none;
+            }
+            #am-context-menu .am-ctx-item {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                padding: 7px 10px;
+                border-radius: 5px;
+                cursor: pointer;
+                white-space: nowrap;
+                transition: background 0.12s ease;
+            }
+            #am-context-menu .am-ctx-item:hover {
+                background: rgba(250, 36, 60, 0.24);
+            }
+            #am-context-menu .am-ctx-item.am-ctx-danger {
+                color: #ff6072;
+            }
+            #am-context-menu .am-ctx-sep {
+                height: 1px;
+                margin: 4px 6px;
+                background: rgba(255, 255, 255, 0.12);
             }
         `;
         (document.head || document.documentElement).appendChild(style);
@@ -2021,6 +2080,140 @@
         } catch {}
     };
 
+    const closeAmContextMenu = () => {
+        try {
+            document.getElementById("am-context-menu")?.remove();
+        } catch {}
+    };
+
+    const copyTextToClipboard = async (text) => {
+        const val = String(text || "");
+        if (!val) return false;
+        try {
+            if (navigator.clipboard?.writeText) {
+                await navigator.clipboard.writeText(val);
+                return true;
+            }
+        } catch {}
+        try {
+            const ta = document.createElement("textarea");
+            ta.value = val;
+            ta.style.cssText = "position:fixed;left:-9999px;top:-9999px;opacity:0;";
+            document.body.appendChild(ta);
+            ta.select();
+            const ok = document.execCommand("copy");
+            ta.remove();
+            return ok;
+        } catch {
+            return false;
+        }
+    };
+
+    const showAmFavContextMenu = (clientX, clientY, fav, fullFavList) => {
+        ensureAmBridgeStyles();
+        closeAmContextMenu();
+        if (!fav || !fav.id) return;
+
+        const menu = document.createElement("div");
+        menu.id = "am-context-menu";
+        const isCurrent = directAmActive && directTrack && String(directTrack.id) === String(fav.id);
+
+        const addItem = (label, onClick, danger = false) => {
+            const item = document.createElement("div");
+            item.className = danger ? "am-ctx-item am-ctx-danger" : "am-ctx-item";
+            item.textContent = label;
+            item.addEventListener("mousedown", (ev) => ev.stopPropagation());
+            item.addEventListener("click", (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                closeAmContextMenu();
+                onClick();
+            });
+            menu.appendChild(item);
+        };
+
+        const addSep = () => {
+            const sep = document.createElement("div");
+            sep.className = "am-ctx-sep";
+            menu.appendChild(sep);
+        };
+
+        if (isCurrent) {
+            addItem(directPlaying ? "⏸ 暂停播放" : "▶ 继续播放", () => handleDirectPlayPause());
+        } else {
+            addItem("▶ 立即播放", () => playDirectTrack(fav, fullFavList, "liked"));
+        }
+
+        const songCopyText = fav.artistName ? `${fav.name || ""} - ${fav.artistName}` : `${fav.name || ""}`;
+        addItem("📋 复制歌名与歌手", async () => {
+            const ok = await copyTextToClipboard(songCopyText);
+            showToast(ok ? "已复制歌名与歌手" : "复制失败", !ok);
+        });
+
+        if (fav.albumName) {
+            addItem("💿 复制专辑名", async () => {
+                const ok = await copyTextToClipboard(fav.albumName);
+                showToast(ok ? "已复制专辑名" : "复制失败", !ok);
+            });
+        }
+
+        addSep();
+        addItem("💔 从我喜欢的音乐移除", () => toggleFavorite(fav), true);
+
+        menu.style.left = `${clientX}px`;
+        menu.style.top = `${clientY}px`;
+        document.body.appendChild(menu);
+
+        const rect = menu.getBoundingClientRect();
+        const maxLeft = Math.max(8, window.innerWidth - rect.width - 8);
+        const maxTop = Math.max(8, window.innerHeight - rect.height - 8);
+        menu.style.left = `${Math.max(8, Math.min(clientX, maxLeft))}px`;
+        menu.style.top = `${Math.max(8, Math.min(clientY, maxTop))}px`;
+    };
+
+    const setLikedEmptyTipHidden = (container, hidden, lst = null, restoreAncestors = true) => {
+        try {
+            if (!container) return;
+            const tips = container.querySelectorAll(".n-nmusic, .j-empty, .u-empty");
+            tips.forEach((el) => {
+                if (hidden) {
+                    if (el.getAttribute("data-am-empty-hidden") !== "1") {
+                        el.dataset.amPrevDisplay = el.style.display || "";
+                        el.setAttribute("data-am-empty-hidden", "1");
+                    }
+                    el.style.display = "none";
+                } else if (el.getAttribute("data-am-empty-hidden") === "1") {
+                    el.style.display = el.dataset.amPrevDisplay || "";
+                    el.removeAttribute("data-am-empty-hidden");
+                    delete el.dataset.amPrevDisplay;
+                }
+            });
+            if (hidden && lst) {
+                let cur = lst;
+                while (cur && cur !== container && cur !== document.body) {
+                    if (cur.classList?.contains("f-hide")) {
+                        cur.classList.remove("f-hide");
+                        cur.setAttribute("data-am-unhidden-cls", "1");
+                    }
+                    if (cur.style?.display === "none") {
+                        cur.style.display = "";
+                        cur.setAttribute("data-am-unhidden-disp", "1");
+                    }
+                    cur = cur.parentElement;
+                }
+            } else if (!hidden) {
+                container.querySelectorAll("[data-am-unhidden-cls='1']").forEach((el) => {
+                    if (restoreAncestors) el.classList.add("f-hide");
+                    el.removeAttribute("data-am-unhidden-cls");
+                });
+                container.querySelectorAll("[data-am-unhidden-disp='1']").forEach((el) => {
+                    if (restoreAncestors) el.style.display = "none";
+                    el.removeAttribute("data-am-unhidden-disp");
+                });
+            }
+        } catch {}
+    };
+
     const setCellTextPreservingStyle = (cell, text) => {
         if (!cell) return;
         const box = cell.querySelector(".f-thide, .text") || cell;
@@ -2142,6 +2335,12 @@
         li.addEventListener("contextmenu", (e) => {
             e.preventDefault();
             e.stopPropagation();
+            const parentLst = li.closest(".lst");
+            parentLst?.querySelectorAll("li.itm.z-sel, li.itm.js-selected").forEach((r) => {
+                r.classList.remove("z-sel", "js-selected");
+            });
+            li.classList.add("z-sel");
+            showAmFavContextMenu(e.clientX, e.clientY, fav, fullFavList);
         });
 
         return li;
@@ -2172,7 +2371,7 @@
             : allFavs;
 
         const nativeLis = Array.from(lst.querySelectorAll("li.itm:not(.am-fav-item)"));
-        if (nativeLis.length === 0) return;
+        if (nativeLis.length === 0 && (!q || !cachedLikedRowProto)) return;
 
         if (!q) {
             const domIds = nativeLis.map((nli) => String(nli.dataset.resId || nli.getAttribute("data-res-id") || "")).filter(Boolean);
@@ -2199,7 +2398,27 @@
             lst.querySelectorAll("li.am-fav-item").forEach((n) => n.remove());
 
             const cleanNativeLis = Array.from(lst.querySelectorAll("li.itm:not(.am-fav-item)"));
-            if (cleanNativeLis.length === 0) return;
+            const tipContainer = visibleLikedRoot || lst.closest(".m-plylist_playlist, .m-plylist-pl2") || document;
+
+            if (cleanNativeLis.length === 0) {
+                if (q && cachedLikedRowProto && filteredFavs.length > 0) {
+                    setLikedEmptyTipHidden(tipContainer, true, lst, true);
+                    const targetHost = lst.querySelector(".pl-di") || lst;
+                    const sortedFavs = [...filteredFavs].sort((a, b) => Number(b.addedAt || 0) - Number(a.addedAt || 0));
+                    const offsets = cachedLikedColOffsets || { dArtist: 1, dAlbum: 2, dDur: 3 };
+                    for (const fav of sortedFavs) {
+                        targetHost.appendChild(buildAmPlaylistRow(cachedLikedRowProto, fav, offsets, allFavs));
+                    }
+                    lst.dataset.amInjectedSig = sig;
+                    syncLikedPlaylistPlayingState();
+                } else {
+                    setLikedEmptyTipHidden(tipContainer, false, lst, true);
+                    lst.dataset.amInjectedSig = sig;
+                }
+                return;
+            }
+
+            setLikedEmptyTipHidden(tipContainer, false, lst, false);
 
             if (filteredFavs.length > 0) {
                 const proto = cleanNativeLis.find((li) => !li.classList.contains("z-dis") && !li.classList.contains("z-play") && !li.classList.contains("z-pause")) || cleanNativeLis[0];
@@ -2214,6 +2433,8 @@
                     dAlbum: (hTitle >= 0 && hAlbum > hTitle) ? (hAlbum - hTitle) : 2,
                     dDur: (hTitle >= 0 && hDur > hTitle) ? (hDur - hTitle) : 3
                 };
+                cachedLikedRowProto = proto.cloneNode(true);
+                cachedLikedColOffsets = colOffsets;
 
                 const nativeById = new Map();
                 for (const nli of cleanNativeLis) {
@@ -2436,6 +2657,7 @@
         directLyricsState = { trackId: null, lines: [], source: "" };
         directLrclibRequestedFor = null;
         lastSyncedSingleTrackId = null;
+        standaloneGreyContext = null;
         pauseAmClock();
         resetSeekState();
         stopNativeSyncLoop();
@@ -2584,6 +2806,7 @@
         directLyricsState = { trackId: null, lines: [], source: "" };
         directLrclibRequestedFor = null;
         lastSyncedSingleTrackId = null;
+        standaloneGreyContext = null;
         pauseAmClock();
         resetSeekState();
         stopNativeSyncLoop();
@@ -2601,11 +2824,26 @@
         if (!directTrack || !Array.isArray(directPlaylist) || directPlaylist.length === 0) return;
         const idx = directPlaylist.findIndex((it) => String(it.id) === String(directTrack.id));
         if (idx < 0) {
-            playDirectTrack(directPlaylist[0], directPlaylist);
+            playDirectTrack(directPlaylist[0], directPlaylist, directPlayContext);
             return;
         }
         const nextIdx = (idx + delta + directPlaylist.length) % directPlaylist.length;
-        playDirectTrack(directPlaylist[nextIdx], directPlaylist);
+        playDirectTrack(directPlaylist[nextIdx], directPlaylist, directPlayContext);
+    };
+
+    const playRandomInDirectPlaylist = () => {
+        if (!Array.isArray(directPlaylist) || directPlaylist.length === 0) return false;
+        if (directPlaylist.length === 1) {
+            replayCurrentDirectTrack();
+            return true;
+        }
+        const curId = String(directTrack?.id || "");
+        const pool = directPlaylist.filter((it) => String(it.id) !== curId);
+        const list = pool.length > 0 ? pool : directPlaylist;
+        const next = list[Math.floor(Math.random() * list.length)];
+        if (!next) return false;
+        playDirectTrack(next, directPlaylist, directPlayContext);
+        return true;
     };
 
     const replayCurrentDirectTrack = () => {
@@ -2613,8 +2851,50 @@
         playDirectTrack({ ...directTrack }, directPlaylist, directPlayContext, true);
     };
 
+    const stepInVisibleGreyContextList = (delta) => {
+        if (!standaloneGreyContext?.ncmSongId) return false;
+        try {
+            const rows = Array.from(document.querySelectorAll(
+                ".m-plylist:not(.f-hide) li.itm, .m-plylist-pl2:not(.f-hide) li.itm, .srchsongst .item, .m-table tbody tr"
+            )).filter((el) => el.offsetParent !== null);
+            const curId = String(standaloneGreyContext.ncmSongId);
+            const curIdx = rows.findIndex((el) => !el.classList.contains("am-fav-item") && extractDisabledRowSongMeta(el).songId === curId);
+            if (curIdx >= 0 && rows.length > 1) {
+                const nextRow = rows[(curIdx + delta + rows.length) % rows.length];
+                if (nextRow.classList.contains("am-fav-item")) {
+                    const tid = String(nextRow.dataset.amTrackId || "");
+                    const fav = getFavorites().find((f) => String(f.id) === tid);
+                    if (fav) {
+                        playDirectTrack(fav, getFavorites(), "liked");
+                        return true;
+                    }
+                } else if (nextRow.classList.contains("z-dis") || nextRow.classList.contains("js-dis") || nextRow.classList.contains("j-dis")) {
+                    const { songId, fallbackName } = extractDisabledRowSongMeta(nextRow);
+                    if (songId) {
+                        playStandaloneGreySong(songId, fallbackName);
+                        return true;
+                    }
+                } else {
+                    const prevAid = currentAudioId[0];
+                    markExpectNativeAutoplay();
+                    exitDirectForNativeSwitch();
+                    if (prevAid) {
+                        emit("audioplayer.onPlayState", prevAid, `${prevAid}|pause|0`, 2);
+                    }
+                    skipNextMixRoll = true;
+                    nextRow.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true, view: window }));
+                    return true;
+                }
+            }
+        } catch {}
+        return false;
+    };
+
     const stepInLikedOrDirectPlaylist = (delta) => {
         if (!directTrack) return false;
+        if (directPlayContext === "grey-direct") {
+            return stepInVisibleGreyContextList(delta);
+        }
         try {
             if (isViewingLikedPlaylist()) {
                 const lst = getLikedPlaylistListEl();
@@ -2669,6 +2949,14 @@
 
     const handleDirectPrevNext = (delta) => {
         if (!directAmActive) return;
+        if ((directPlayContext === "album" || directPlayContext === "artist") && Array.isArray(directPlaylist) && directPlaylist.length > 1) {
+            if (getNcmPlayMode() === "random") {
+                playRandomInDirectPlaylist();
+            } else {
+                playAdjacentDirect(delta);
+            }
+            return;
+        }
         if (!isNcmSingleRepeatMode() && isMixShuffleEnabled() && isNcmShuffleMode()) {
             advanceMixedQueue(delta);
         } else if (!stepInLikedOrDirectPlaylist(delta)) {
@@ -2725,6 +3013,9 @@
             directPlayContext = playContext;
         } else if (!wasAlreadyDirect) {
             directPlayContext = "list";
+        }
+        if (directPlayContext !== "grey-direct") {
+            standaloneGreyContext = null;
         }
         ncmSongsSinceLastAm = 0;
         amActive = false;
@@ -2824,7 +3115,8 @@
             albumName: directTrack.albumName,
             durationSec: directTrack.durationSec,
             artworkUrl: directTrack.artworkUrl,
-            artworkLargeUrl: directTrack.artworkLargeUrl
+            artworkLargeUrl: directTrack.artworkLargeUrl,
+            volume: getEffectiveAmVolume()
         });
     };
 
@@ -3021,8 +3313,60 @@
                     authorized: !!msg.authorized,
                     storefront: msg.storefront || "us"
                 };
+                if (bridgeStatus.ready) {
+                    sendCmd({ action: "volume", volume: getEffectiveAmVolume() });
+                }
                 notifyConfigUI();
                 break;
+
+            case "matchSongResult": {
+                const reqIdNum = Number(msg.reqId || 0);
+                const pendingMeta = pendingStandaloneMatches.get(reqIdNum) || null;
+                pendingStandaloneMatches.delete(reqIdNum);
+                if (reqIdNum !== activeStandaloneMatchReqId) return;
+                if (!msg.chosen) {
+                    if (Array.isArray(msg.results) && msg.results.length > 0) {
+                        standaloneGreyContext = {
+                            ncmSongId: String(msg.songId || pendingMeta?.songId || ""),
+                            meta: pendingMeta,
+                            results: msg.results,
+                            chosenId: null
+                        };
+                        notifyConfigUI();
+                        showToast("未自动匹配高置信度版本，可在插件设置中手动选择候选", true);
+                    } else {
+                        showToast(
+                            msg.error === "notAuthorized"
+                                ? "请先登录 Apple Music"
+                                : "Apple Music 未收录该下架曲目",
+                            true
+                        );
+                    }
+                    return;
+                }
+                const chosen = {
+                    ...msg.chosen,
+                    artworkUrl: msg.chosen.artworkUrl || pendingMeta?.artworkUrl || "",
+                    artworkLargeUrl: msg.chosen.artworkLargeUrl || pendingMeta?.artworkLargeUrl || pendingMeta?.artworkUrl || ""
+                };
+                if (msg.songId && chosen.id) {
+                    setAutoCache(msg.songId, {
+                        trackId: chosen.id,
+                        trackName: chosen.name || "",
+                        artistName: chosen.artistName || "",
+                        duration: normalizeDurationSec(chosen.durationSec || 0)
+                    });
+                }
+                standaloneGreyContext = {
+                    ncmSongId: String(msg.songId || pendingMeta?.songId || ""),
+                    meta: pendingMeta,
+                    results: Array.isArray(msg.results) ? msg.results : [],
+                    chosenId: String(chosen.id || "")
+                };
+                playDirectTrack(chosen, [chosen], "grey-direct", true);
+                notifyConfigUI();
+                break;
+            }
 
             case "searchResults":
                 if (msg.songId && String(msg.songId) !== String(activeNcmSongId)) return;
@@ -3035,9 +3379,66 @@
                 if (msg.reqId && Number(msg.reqId) !== activeSearchReqId) return;
                 catalogSearching = false;
                 catalogSearchError = msg.error || null;
-                catalogSearchResults = Array.isArray(msg.results) ? msg.results : [];
+                catalogSearchResults = Array.isArray(msg.songs)
+                    ? msg.songs
+                    : (Array.isArray(msg.results) ? msg.results : []);
+                catalogSearchArtists = Array.isArray(msg.artists) ? msg.artists : [];
+                catalogSearchAlbums = Array.isArray(msg.albums) ? msg.albums : [];
                 renderSearchCard();
                 break;
+
+            case "albumDetailResult": {
+                const aid = String(msg.albumId || "");
+                const detail = msg.error ? null : {
+                    album: msg.album || null,
+                    tracks: Array.isArray(msg.tracks) ? msg.tracks : []
+                };
+                if (!msg.error && detail?.album && aid) {
+                    if (albumDetailCache.size >= 40) {
+                        const oldK = albumDetailCache.keys().next().value;
+                        if (oldK !== undefined) albumDetailCache.delete(oldK);
+                    }
+                    albumDetailCache.set(aid, detail);
+                }
+                let updated = false;
+                for (const entry of searchDetailStack) {
+                    if (entry.type === "album" && String(entry.id) === aid) {
+                        entry.loading = false;
+                        entry.error = msg.error || null;
+                        entry.data = detail;
+                        updated = true;
+                    }
+                }
+                if (updated) renderSearchCard();
+                break;
+            }
+
+            case "artistDetailResult": {
+                const arid = String(msg.artistId || "");
+                const detail = msg.error ? null : {
+                    artist: msg.artist || null,
+                    topSongs: Array.isArray(msg.topSongs) ? msg.topSongs : [],
+                    albums: Array.isArray(msg.albums) ? msg.albums : []
+                };
+                if (!msg.error && detail?.artist && arid) {
+                    if (artistDetailCache.size >= 40) {
+                        const oldK = artistDetailCache.keys().next().value;
+                        if (oldK !== undefined) artistDetailCache.delete(oldK);
+                    }
+                    artistDetailCache.set(arid, detail);
+                }
+                let updated = false;
+                for (const entry of searchDetailStack) {
+                    if (entry.type === "artist" && String(entry.id) === arid) {
+                        entry.loading = false;
+                        entry.error = msg.error || null;
+                        entry.data = detail;
+                        updated = true;
+                    }
+                }
+                if (updated) renderSearchCard();
+                break;
+            }
 
             case "loveResult":
                 if (msg.ok) {
@@ -3300,11 +3701,17 @@
                     resetSeekState();
                     if (isNcmSingleRepeatMode()) {
                         replayCurrentDirectTrack();
+                    } else if ((directPlayContext === "album" || directPlayContext === "artist") && Array.isArray(directPlaylist) && directPlaylist.length > 1) {
+                        if (getNcmPlayMode() === "random") {
+                            playRandomInDirectPlaylist();
+                        } else {
+                            playAdjacentDirect(1);
+                        }
                     } else if (isMixShuffleEnabled() && isNcmShuffleMode()) {
                         advanceMixedQueue(1);
                     } else if (stepInLikedOrDirectPlaylist(1)) {
                         return;
-                    } else if (directPlayContext === "liked") {
+                    } else if (directPlayContext === "liked" || directPlayContext === "grey-direct") {
                         markExpectNativeAutoplay();
                         exitDirectForNativeSwitch();
                         skipNextMixRoll = true;
@@ -3383,6 +3790,90 @@
         return m ? m[1] : null;
     };
 
+    const isOfficialNetEaseStreamUrl = (rawUrl) => {
+        const s = String(rawUrl || "").trim();
+        if (!s) return true;
+        const lower = s.toLowerCase();
+        if (lower.startsWith("orpheus:") || lower.startsWith("blob:") || lower.startsWith("file:")) {
+            return true;
+        }
+        if (lower.includes("music.163.com/package/")) {
+            return false;
+        }
+        try {
+            const u = new URL(s);
+            const h = u.hostname.toLowerCase();
+            if (h === "127.0.0.1" || h === "localhost") return false;
+            return h.endsWith(".126.net") || h === "126.net" || h.endsWith(".163.com") || h === "163.com";
+        } catch {
+            return true;
+        }
+    };
+
+    const isRestrictedTrialLoad = (audioId, info) => {
+        if (!info || info.path) return false;
+        try {
+            const playing = betterncm.ncm.getPlaying();
+            const song = playing?.song || playing?.data;
+            if (!song) return false;
+            const loadSid = String(info.songId || parseSongIdFromUrl(info.musicurl) || parseSongIdFromAudioId(audioId) || "");
+            if (loadSid && song.id && String(song.id) !== loadSid) return false;
+            if (song.privilege?.cs) return false;
+            const fullDurSec = Number(song.duration || song.dt || 0) / 1000;
+            if (Number(song.privilege?.st) < 0) return true;
+            if (song.freeTrialInfo && typeof song.freeTrialInfo === "object") {
+                const dur = Number(song.freeTrialInfo.end || 0) - Number(song.freeTrialInfo.start || 0);
+                if (dur > 0 && dur <= 75 && (fullDurSec <= 0 || fullDurSec > dur + 15)) {
+                    return true;
+                }
+            }
+            const fee = Number(song.fee ?? song.privilege?.fee ?? 0);
+            const fileSize = Number(info.fileSize || 0);
+            const rawBitrate = Number(info.bitrate || 0);
+            if ((fee === 1 || fee === 4) && fullDurSec > 95 && fileSize > 0 && rawBitrate > 0) {
+                const bps = rawBitrate > 10000 ? rawBitrate : rawBitrate * 1000;
+                const estClipSec = (fileSize * 8) / bps;
+                if (estClipSec >= 10 && estClipSec <= 68 && estClipSec < fullDurSec * 0.45) {
+                    return true;
+                }
+            }
+        } catch {}
+        return false;
+    };
+
+    const extractDisabledRowSongMeta = (row) => {
+        if (!row) return { songId: "", fallbackName: "" };
+        const hasSelfId = Boolean(
+            row.dataset?.resId ||
+            row.getAttribute?.("data-res-id") ||
+            row.dataset?.id ||
+            row.getAttribute?.("data-id")
+        );
+        const idNode = hasSelfId
+            ? row
+            : row.querySelector?.("[data-res-type='18'][data-res-id], [data-res-id]");
+        const resType =
+            idNode?.getAttribute?.("data-res-type") ||
+            idNode?.dataset?.resType ||
+            row.getAttribute?.("data-res-type") ||
+            row.dataset?.resType ||
+            "";
+        if (resType && String(resType) !== "18") return { songId: "", fallbackName: "" };
+        const rawId =
+            idNode?.dataset?.resId ||
+            idNode?.getAttribute?.("data-res-id") ||
+            row.dataset?.resId ||
+            row.getAttribute?.("data-res-id") ||
+            row.dataset?.id ||
+            row.getAttribute?.("data-id") ||
+            "";
+        const songId = /^\d+$/.test(String(rawId).trim()) ? String(rawId).trim() : "";
+        const fallbackName = String(
+            row.querySelector?.(".tit .s-fc1, .tit b, .title .tit, .td.w0 .sn .text b, .sn .text, .f-thide a, .tit")?.textContent || ""
+        ).trim();
+        return { songId, fallbackName };
+    };
+
     const resolveSongMetadata = async (songId) => {
         try {
             const playing = betterncm.ncm.getPlaying();
@@ -3390,13 +3881,16 @@
             if (song && (!songId || String(song.id) === String(songId))) {
                 const artists = (song.artists || song.ar || []).map((a) => a.name).filter(Boolean);
                 const album = song.album?.name || song.al?.name || "";
+                const picUrl = song.album?.picUrl || song.al?.picUrl || "";
                 const durationSec = Math.round((song.duration || song.dt || 0) / 1000);
                 return {
                     songId: String(song.id || songId || ""),
                     name: song.name || "",
                     artists,
                     album,
-                    durationSec
+                    durationSec,
+                    artworkUrl: picUrl ? `${picUrl}?param=100y100` : "",
+                    artworkLargeUrl: picUrl ? `${picUrl}?param=600y600` : ""
                 };
             }
         } catch {}
@@ -3409,19 +3903,82 @@
                 if (song) {
                     const artists = (song.artists || song.ar || []).map((a) => a.name).filter(Boolean);
                     const album = song.album?.name || song.al?.name || "";
+                    const picUrl = song.album?.picUrl || song.al?.picUrl || "";
                     const durationSec = Math.round((song.duration || song.dt || 0) / 1000);
                     return {
                         songId: String(song.id),
                         name: song.name || "",
                         artists,
                         album,
-                        durationSec
+                        durationSec,
+                        artworkUrl: picUrl ? `${picUrl}?param=100y100` : "",
+                        artworkLargeUrl: picUrl ? `${picUrl}?param=600y600` : ""
                     };
                 }
             } catch {}
         }
 
         return null;
+    };
+
+    const playStandaloneGreySong = async (songId, fallbackName = "", manualTrackId = null, forceSearch = false) => {
+        if (!songId) return;
+        if (!wsConnected || !bridgeStatus.ready) {
+            showToast("Apple Music 桥接服务正在连接，请稍候", true);
+            return;
+        }
+        if (!bridgeStatus.authorized) {
+            showToast("请先登录 Apple Music（已为你打开登录窗口）", true);
+            openBridgeWindow();
+            return;
+        }
+        const reqId = ++standaloneMatchReqSeq;
+        activeStandaloneMatchReqId = reqId;
+        const meta = (await resolveSongMetadata(songId)) || (fallbackName ? {
+            songId: String(songId),
+            name: fallbackName,
+            artists: [],
+            album: "",
+            durationSec: 0,
+            artworkUrl: "",
+            artworkLargeUrl: ""
+        } : null);
+        if (reqId !== activeStandaloneMatchReqId) return;
+        if (!meta || !meta.name) {
+            showToast("无法获取该灰歌信息", true);
+            return;
+        }
+        const sid = String(songId);
+        const mapId = getManualMap()[sid];
+        const cachedId = forceSearch ? null : getAutoCache()[sid]?.trackId;
+        const overrideId = manualTrackId || mapId || cachedId || null;
+        const isAutoCached = !manualTrackId && !mapId && !!cachedId;
+        if (!overrideId) {
+            showToast("正在从 Apple Music 匹配灰歌...");
+        }
+        if (pendingStandaloneMatches.size >= 20) {
+            const oldestKey = pendingStandaloneMatches.keys().next().value;
+            if (oldestKey !== undefined) pendingStandaloneMatches.delete(oldestKey);
+        }
+        pendingStandaloneMatches.set(reqId, meta);
+        const sent = sendCmd({
+            action: "matchSong",
+            reqId,
+            songId: sid,
+            name: meta.name,
+            artists: meta.artists,
+            album: meta.album,
+            durationSec: meta.durationSec,
+            artworkUrl: meta.artworkUrl || "",
+            artworkLargeUrl: meta.artworkLargeUrl || "",
+            manualTrackId: overrideId,
+            isAutoCached,
+            forceSearch: !!forceSearch
+        });
+        if (!sent) {
+            pendingStandaloneMatches.delete(reqId);
+            showToast("Apple Music 桥接未连接，请稍候重试", true);
+        }
     };
 
     const playViaAppleMusic = async (songId, manualTrackId = null, forceSearch = false) => {
@@ -3441,11 +3998,10 @@
 
         const map = getManualMap();
         const autoCache = getAutoCache();
-        const overrideId =
-            manualTrackId ||
-            map[String(meta.songId)] ||
-            (forceSearch ? null : autoCache[String(meta.songId)]?.trackId) ||
-            null;
+        const mapId = map[String(meta.songId)];
+        const cachedId = forceSearch ? null : autoCache[String(meta.songId)]?.trackId;
+        const overrideId = manualTrackId || mapId || cachedId || null;
+        const isAutoCached = !manualTrackId && !mapId && !!cachedId;
 
         const sent = sendCmd({
             action: "playSong",
@@ -3454,7 +4010,10 @@
             artists: meta.artists,
             album: meta.album,
             durationSec: meta.durationSec,
-            manualTrackId: overrideId
+            manualTrackId: overrideId,
+            isAutoCached,
+            forceSearch: !!forceSearch,
+            volume: getEffectiveAmVolume()
         });
 
         if (!sent) {
@@ -3498,10 +4057,11 @@
             if (audioId) {
                 lastKnownAudioId = [audioId, audioId];
             }
-            const isGreyUnblocked =
+            const isGreyOrTrial = Boolean(
                 info &&
-                typeof info.musicurl === "string" &&
-                info.musicurl.includes("music.163.com/package/");
+                !info.path &&
+                (!isOfficialNetEaseStreamUrl(info.musicurl) || isRestrictedTrialLoad(audioId, info))
+            );
 
             const shouldInterceptMix =
                 !skipNextMixRoll &&
@@ -3559,7 +4119,7 @@
                 authorized: bridgeStatus.authorized
             }));
 
-            if (isGreyUnblocked && isEnabled() && wsConnected && bridgeStatus.ready) {
+            if (isGreyOrTrial && isEnabled() && wsConnected && bridgeStatus.ready) {
                 pauseAllNativeAudio(false);
                 try {
                     prev.call(channel, "audioplayer.pause", () => {}, ["", ""]);
@@ -3596,6 +4156,12 @@
             lastNormalLoadedId = String(info?.songId || parseSongIdFromAudioId(audioId) || "");
             ncmSongsSinceLastAm++;
             setAudioOwner("ncm", "nativeLoad");
+            activeNcmSongId = null;
+            activeSongMeta = null;
+            currentTrackInfo = null;
+            currentSearchResults = [];
+            chosenTrackId = null;
+            standaloneGreyContext = null;
             if (amActive || wasDirectAm || bridgePossiblyPlaying) {
                 amActive = false;
                 amPlaying = false;
@@ -3603,11 +4169,10 @@
                 stopDesktopLyricLoop();
                 resetSeekState();
                 restoreRealAudioPlayer(true);
-                activeNcmSongId = null;
-                currentTrackInfo = null;
                 updateBadge();
                 sendCmd({ action: "stop" });
             }
+            notifyConfigUI();
             return prev.call(channel, name, callback, args);
         }
 
@@ -3616,6 +4181,16 @@
             savedVolume = vol;
             sendCmd({ action: "volume", volume: getEffectiveAmVolume(vol) });
             if (amActive || directAmActive) {
+                try {
+                    const lfp = window.loadedPlugins?.LibFrontendPlay;
+                    if (lfp) lfp.volume = vol;
+                    if (savedRealAudioPlayer && !savedRealAudioPlayer.__isAmProxy) {
+                        savedRealAudioPlayer.volume = Math.max(0, Math.min(1, vol));
+                    }
+                    if ((!lfp || lfp.temporaryDisabled) && rawChannelCall) {
+                        rawChannelCall.call(channel, "audioplayer.setVolume", () => {}, args);
+                    }
+                } catch {}
                 if (typeof callback === "function") callback(true);
                 emit("audioplayer.onVolume", currentAudioId[0], "", 0, vol);
                 return;
@@ -3729,13 +4304,75 @@
         sendCmd({ action: "searchCatalog", reqId, term, limit: 12 });
     };
 
+    const openAmAlbumDetail = (albumSummary) => {
+        const id = String(albumSummary?.id || "").trim();
+        if (!id) return;
+        searchCardCollapsed = false;
+        const cached = albumDetailCache.get(id) || null;
+        const reqId = ++searchReqSeq;
+        searchDetailStack.push({
+            type: "album",
+            id,
+            summary: albumSummary,
+            loading: !cached,
+            error: null,
+            data: cached,
+            reqId
+        });
+        renderSearchCard();
+        if (!cached) {
+            if (!wsConnected || !bridgeStatus.ready) {
+                const top = searchDetailStack[searchDetailStack.length - 1];
+                if (top && top.reqId === reqId) {
+                    top.loading = false;
+                    top.error = "Apple Music 桥接服务未就绪";
+                    renderSearchCard();
+                }
+                return;
+            }
+            sendCmd({ action: "getAlbumDetail", reqId, albumId: id });
+        }
+    };
+
+    const openAmArtistDetail = (artistSummary) => {
+        const id = String(artistSummary?.id || "").trim();
+        if (!id) return;
+        searchCardCollapsed = false;
+        const cached = artistDetailCache.get(id) || null;
+        const reqId = ++searchReqSeq;
+        searchDetailStack.push({
+            type: "artist",
+            id,
+            summary: artistSummary,
+            subTab: "topSongs",
+            loading: !cached,
+            error: null,
+            data: cached,
+            reqId
+        });
+        renderSearchCard();
+        if (!cached) {
+            if (!wsConnected || !bridgeStatus.ready) {
+                const top = searchDetailStack[searchDetailStack.length - 1];
+                if (top && top.reqId === reqId) {
+                    top.loading = false;
+                    top.error = "Apple Music 桥接服务未就绪";
+                    renderSearchCard();
+                }
+                return;
+            }
+            sendCmd({ action: "getArtistDetail", reqId, artistId: id, artistName: artistSummary?.name || "" });
+        }
+    };
+
     const renderSearchCard = () => {
         const card = document.getElementById("am-search-card");
         if (!card) return;
 
         const favs = getFavorites();
-        const activeList = searchCardTab === "favorites" ? favs : catalogSearchResults;
         const sfLabel = (bridgeStatus.storefront || "tr").toUpperCase();
+        const inDetail = searchDetailStack.length > 0;
+        const curView = inDetail ? searchDetailStack[searchDetailStack.length - 1] : null;
 
         card.innerHTML = "";
 
@@ -3759,7 +4396,7 @@
         if (lastSearchTerm) left.appendChild(kwTag);
 
         const right = document.createElement("div");
-        right.style.cssText = "display:flex;align-items:center;gap:6px;";
+        right.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
 
         const makePill = (text, active, onClick) => {
             const b = document.createElement("button");
@@ -3769,16 +4406,17 @@
             return b;
         };
 
-        right.appendChild(makePill(`搜索结果 (${catalogSearchResults.length})`, searchCardTab === "results", () => {
-            searchCardTab = "results";
+        const switchTab = (tab) => {
+            searchCardTab = tab;
+            searchDetailStack = [];
             searchCardCollapsed = false;
             renderSearchCard();
-        }));
-        right.appendChild(makePill(`我的 AM 喜欢 (${favs.length})`, searchCardTab === "favorites", () => {
-            searchCardTab = "favorites";
-            searchCardCollapsed = false;
-            renderSearchCard();
-        }));
+        };
+
+        right.appendChild(makePill(`单曲 (${catalogSearchResults.length})`, !inDetail && searchCardTab === "songs", () => switchTab("songs")));
+        right.appendChild(makePill(`歌手 (${catalogSearchArtists.length})`, !inDetail && searchCardTab === "artists", () => switchTab("artists")));
+        right.appendChild(makePill(`专辑 (${catalogSearchAlbums.length})`, !inDetail && searchCardTab === "albums", () => switchTab("albums")));
+        right.appendChild(makePill(`我的喜欢 (${favs.length})`, !inDetail && searchCardTab === "favorites", () => switchTab("favorites")));
         right.appendChild(makePill(searchCardCollapsed ? "展开" : "收起", false, () => {
             searchCardCollapsed = !searchCardCollapsed;
             renderSearchCard();
@@ -3791,9 +4429,338 @@
         if (searchCardCollapsed) return;
 
         const body = document.createElement("div");
-        body.style.cssText = "margin-top:8px;max-height:260px;overflow-y:auto;display:flex;flex-direction:column;gap:5px;";
+        body.style.cssText = `margin-top:8px;max-height:${inDetail ? 310 : 265}px;overflow-y:auto;display:flex;flex-direction:column;gap:5px;`;
 
-        if (searchCardTab === "results") {
+        const renderSongRow = (item, playlistContext, contextTag, indexLabel = "", showArtwork = true) => {
+            const row = document.createElement("div");
+            const isPlayingThis = directAmActive && directTrack && String(directTrack.id) === String(item.id);
+            const loved = isFavorite(item.id);
+            row.style.cssText = `display:flex;align-items:center;gap:10px;padding:6px 8px;border-radius:8px;cursor:pointer;border:1px solid ${isPlayingThis ? "#fa243c" : "rgba(128,128,128,0.18)"};background:${isPlayingThis ? "rgba(250,36,60,0.14)" : "rgba(128,128,128,0.06)"};`;
+
+            if (indexLabel) {
+                const idxSpan = document.createElement("span");
+                idxSpan.style.cssText = "width:20px;text-align:center;font-size:11px;opacity:0.65;flex-shrink:0;";
+                idxSpan.textContent = indexLabel;
+                row.appendChild(idxSpan);
+            }
+
+            if (showArtwork && item.artworkUrl) {
+                const img = document.createElement("img");
+                img.src = item.artworkUrl;
+                img.style.cssText = "width:34px;height:34px;border-radius:5px;object-fit:cover;flex-shrink:0;";
+                row.appendChild(img);
+            }
+
+            const meta = document.createElement("div");
+            meta.style.cssText = "min-width:0;flex:1;";
+            const tDiv = document.createElement("div");
+            tDiv.style.cssText = `font-weight:${isPlayingThis ? "700" : "600"};font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;`;
+            tDiv.textContent = item.name || "";
+            const sDiv = document.createElement("div");
+            sDiv.style.cssText = "font-size:11px;opacity:0.75;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+            sDiv.textContent = [item.artistName, item.albumName].filter(Boolean).join(" · ");
+            meta.appendChild(tDiv);
+            meta.appendChild(sDiv);
+            row.appendChild(meta);
+
+            const durSpan = document.createElement("span");
+            durSpan.style.cssText = "font-size:11px;opacity:0.7;flex-shrink:0;";
+            durSpan.textContent = formatTime(item.durationSec);
+            row.appendChild(durSpan);
+
+            const playBtn = document.createElement("button");
+            playBtn.textContent = isPlayingThis ? "播放中" : "▶ 播放";
+            playBtn.style.cssText = `padding:3px 9px;border-radius:6px;border:none;cursor:pointer;font-size:11px;color:#fff;background:${isPlayingThis ? "#d91c32" : "#fa243c"};flex-shrink:0;`;
+            playBtn.onclick = (e) => {
+                e.stopPropagation();
+                playDirectTrack(item, playlistContext, contextTag);
+            };
+            row.appendChild(playBtn);
+
+            const heartBtn = document.createElement("button");
+            heartBtn.textContent = loved ? "♥" : "♡";
+            heartBtn.title = loved ? "取消喜欢" : "加入喜欢并同步到 Apple Music";
+            heartBtn.style.cssText = `background:none;border:none;cursor:pointer;font-size:16px;padding:0 4px;color:${loved ? "#fa243c" : "inherit"};opacity:${loved ? "1" : "0.75"};flex-shrink:0;`;
+            heartBtn.onclick = (e) => {
+                e.stopPropagation();
+                toggleFavorite(item);
+            };
+            row.appendChild(heartBtn);
+
+            row.onclick = () => playDirectTrack(item, playlistContext, contextTag);
+            return row;
+        };
+
+        const renderAlbumRow = (album) => {
+            const row = document.createElement("div");
+            row.style.cssText = "display:flex;align-items:center;gap:10px;padding:6px 8px;border-radius:8px;cursor:pointer;border:1px solid rgba(128,128,128,0.18);background:rgba(128,128,128,0.06);";
+
+            if (album.artworkUrl) {
+                const img = document.createElement("img");
+                img.src = album.artworkUrl;
+                img.style.cssText = "width:40px;height:40px;border-radius:6px;object-fit:cover;flex-shrink:0;";
+                row.appendChild(img);
+            } else {
+                const ph = document.createElement("div");
+                ph.style.cssText = "width:40px;height:40px;border-radius:6px;background:rgba(250,36,60,0.22);display:flex;align-items:center;justify-content:center;font-size:14px;flex-shrink:0;";
+                ph.textContent = "♪";
+                row.appendChild(ph);
+            }
+
+            const meta = document.createElement("div");
+            meta.style.cssText = "min-width:0;flex:1;";
+            const tDiv = document.createElement("div");
+            tDiv.style.cssText = "font-weight:600;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:flex;align-items:center;gap:6px;";
+            const nameSpan = document.createElement("span");
+            nameSpan.style.cssText = "overflow:hidden;text-overflow:ellipsis;";
+            nameSpan.textContent = album.name || "";
+            tDiv.appendChild(nameSpan);
+            if (album.isSingle) {
+                const tag = document.createElement("span");
+                tag.textContent = "Single";
+                tag.style.cssText = "font-size:10px;padding:0 4px;border-radius:3px;border:1px solid rgba(128,128,128,0.45);opacity:0.8;flex-shrink:0;";
+                tDiv.appendChild(tag);
+            }
+            const year = album.releaseDate ? String(album.releaseDate).slice(0, 4) : "";
+            const countStr = album.trackCount > 0 ? `${album.trackCount} 首` : "";
+            const sDiv = document.createElement("div");
+            sDiv.style.cssText = "font-size:11px;opacity:0.75;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+            sDiv.textContent = [album.artistName, year, countStr].filter(Boolean).join(" · ");
+            meta.appendChild(tDiv);
+            meta.appendChild(sDiv);
+            row.appendChild(meta);
+
+            const openBtn = document.createElement("button");
+            openBtn.textContent = "查看专辑 →";
+            openBtn.style.cssText = "padding:3px 9px;border-radius:6px;border:1px solid rgba(250,36,60,0.45);background:transparent;color:inherit;cursor:pointer;font-size:11px;flex-shrink:0;";
+            openBtn.onclick = (e) => {
+                e.stopPropagation();
+                openAmAlbumDetail(album);
+            };
+            row.appendChild(openBtn);
+            row.onclick = () => openAmAlbumDetail(album);
+            return row;
+        };
+
+        const renderArtistRow = (artist) => {
+            const row = document.createElement("div");
+            row.style.cssText = "display:flex;align-items:center;gap:10px;padding:6px 8px;border-radius:8px;cursor:pointer;border:1px solid rgba(128,128,128,0.18);background:rgba(128,128,128,0.06);";
+
+            if (artist.artworkUrl) {
+                const img = document.createElement("img");
+                img.src = artist.artworkUrl;
+                img.style.cssText = "width:38px;height:38px;border-radius:50%;object-fit:cover;flex-shrink:0;";
+                row.appendChild(img);
+            } else {
+                const ph = document.createElement("div");
+                ph.style.cssText = "width:38px;height:38px;border-radius:50%;background:#fa243c;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:14px;flex-shrink:0;";
+                ph.textContent = String(artist.name || "?").trim().charAt(0).toUpperCase() || "?";
+                row.appendChild(ph);
+            }
+
+            const meta = document.createElement("div");
+            meta.style.cssText = "min-width:0;flex:1;";
+            const tDiv = document.createElement("div");
+            tDiv.style.cssText = "font-weight:600;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+            tDiv.textContent = artist.name || "";
+            const sDiv = document.createElement("div");
+            sDiv.style.cssText = "font-size:11px;opacity:0.75;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+            sDiv.textContent = (Array.isArray(artist.genres) && artist.genres.length > 0)
+                ? artist.genres.join(" / ")
+                : "Apple Music 歌手";
+            meta.appendChild(tDiv);
+            meta.appendChild(sDiv);
+            row.appendChild(meta);
+
+            const openBtn = document.createElement("button");
+            openBtn.textContent = "查看歌手 →";
+            openBtn.style.cssText = "padding:3px 9px;border-radius:6px;border:1px solid rgba(250,36,60,0.45);background:transparent;color:inherit;cursor:pointer;font-size:11px;flex-shrink:0;";
+            openBtn.onclick = (e) => {
+                e.stopPropagation();
+                openAmArtistDetail(artist);
+            };
+            row.appendChild(openBtn);
+            row.onclick = () => openAmArtistDetail(artist);
+            return row;
+        };
+
+        if (inDetail && curView) {
+            const topBar = document.createElement("div");
+            topBar.style.cssText = "display:flex;align-items:center;gap:8px;padding-bottom:4px;border-bottom:1px solid rgba(128,128,128,0.18);";
+            const backBtn = makePill("← 返回", false, () => {
+                searchDetailStack.pop();
+                renderSearchCard();
+            });
+            topBar.appendChild(backBtn);
+            const crumb = document.createElement("span");
+            crumb.style.cssText = "font-size:11px;opacity:0.75;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+            crumb.textContent = curView.type === "album"
+                ? `专辑 · ${curView.data?.album?.name || curView.summary?.name || ""}`
+                : `歌手 · ${curView.data?.artist?.name || curView.summary?.name || ""}`;
+            topBar.appendChild(crumb);
+            body.appendChild(topBar);
+
+            if (curView.type === "album") {
+                const alb = curView.data?.album || curView.summary || {};
+                const tracks = curView.data?.tracks || [];
+                const banner = document.createElement("div");
+                banner.style.cssText = "display:flex;align-items:center;gap:12px;padding:6px 4px;";
+                if (alb.artworkUrl) {
+                    const cov = document.createElement("img");
+                    cov.src = alb.artworkUrl;
+                    cov.style.cssText = "width:52px;height:52px;border-radius:8px;object-fit:cover;flex-shrink:0;";
+                    banner.appendChild(cov);
+                }
+                const info = document.createElement("div");
+                info.style.cssText = "min-width:0;flex:1;";
+                const albTitle = document.createElement("div");
+                albTitle.style.cssText = "font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+                albTitle.textContent = alb.name || "";
+                const albSub = document.createElement("div");
+                albSub.style.cssText = "font-size:11px;opacity:0.8;margin-top:2px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;";
+                if (alb.artistName) {
+                    if (alb.artistId) {
+                        const aLink = document.createElement("span");
+                        aLink.textContent = alb.artistName;
+                        aLink.style.cssText = "color:#fa243c;cursor:pointer;text-decoration:underline;";
+                        aLink.onclick = () => openAmArtistDetail({ id: alb.artistId, name: alb.artistName });
+                        albSub.appendChild(aLink);
+                    } else {
+                        const aSpan = document.createElement("span");
+                        aSpan.textContent = alb.artistName;
+                        albSub.appendChild(aSpan);
+                    }
+                }
+                const metaTail = [
+                    alb.releaseDate ? String(alb.releaseDate).slice(0, 4) : "",
+                    (tracks.length || alb.trackCount) ? `${tracks.length || alb.trackCount} 首` : ""
+                ].filter(Boolean).join(" · ");
+                if (metaTail) {
+                    const mSpan = document.createElement("span");
+                    mSpan.textContent = alb.artistName ? `· ${metaTail}` : metaTail;
+                    albSub.appendChild(mSpan);
+                }
+                info.appendChild(albTitle);
+                info.appendChild(albSub);
+                banner.appendChild(info);
+
+                if (tracks.length > 0) {
+                    const playAllBtn = document.createElement("button");
+                    playAllBtn.textContent = "▶ 播放专辑";
+                    playAllBtn.style.cssText = "padding:5px 11px;border-radius:999px;border:none;background:#fa243c;color:#fff;cursor:pointer;font-size:11px;font-weight:600;flex-shrink:0;";
+                    playAllBtn.onclick = () => playDirectTrack(tracks[0], tracks, "album");
+                    banner.appendChild(playAllBtn);
+                }
+                body.appendChild(banner);
+
+                if (curView.loading) {
+                    const msg = document.createElement("div");
+                    msg.style.cssText = "font-size:12px;opacity:0.75;padding:6px 2px;";
+                    msg.textContent = "正在加载专辑曲目...";
+                    body.appendChild(msg);
+                } else if (curView.error) {
+                    const msg = document.createElement("div");
+                    msg.style.cssText = "font-size:12px;color:#f56c6c;padding:6px 2px;";
+                    msg.textContent = `加载失败: ${curView.error}`;
+                    body.appendChild(msg);
+                } else if (tracks.length === 0) {
+                    const msg = document.createElement("div");
+                    msg.style.cssText = "font-size:12px;opacity:0.75;padding:6px 2px;";
+                    msg.textContent = "该专辑暂无可播放曲目。";
+                    body.appendChild(msg);
+                } else {
+                    tracks.forEach((t, idx) => {
+                        body.appendChild(renderSongRow(t, tracks, "album", String(t.trackNumber || idx + 1), false));
+                    });
+                }
+            } else {
+                const ar = curView.data?.artist || curView.summary || {};
+                const topSongs = curView.data?.topSongs || [];
+                const albums = curView.data?.albums || [];
+                const banner = document.createElement("div");
+                banner.style.cssText = "display:flex;align-items:center;gap:12px;padding:6px 4px;flex-wrap:wrap;";
+                if (ar.artworkUrl) {
+                    const av = document.createElement("img");
+                    av.src = ar.artworkUrl;
+                    av.style.cssText = "width:48px;height:48px;border-radius:50%;object-fit:cover;flex-shrink:0;";
+                    banner.appendChild(av);
+                } else {
+                    const ph = document.createElement("div");
+                    ph.style.cssText = "width:48px;height:48px;border-radius:50%;background:#fa243c;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:18px;flex-shrink:0;";
+                    ph.textContent = String(ar.name || "?").trim().charAt(0).toUpperCase() || "?";
+                    banner.appendChild(ph);
+                }
+                const info = document.createElement("div");
+                info.style.cssText = "min-width:0;flex:1;";
+                const arTitle = document.createElement("div");
+                arTitle.style.cssText = "font-weight:700;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
+                arTitle.textContent = ar.name || "";
+                const arSub = document.createElement("div");
+                arSub.style.cssText = "font-size:11px;opacity:0.75;margin-top:2px;";
+                arSub.textContent = (Array.isArray(ar.genres) && ar.genres.length > 0) ? ar.genres.join(" / ") : "Apple Music 歌手";
+                info.appendChild(arTitle);
+                info.appendChild(arSub);
+                banner.appendChild(info);
+
+                if (topSongs.length > 0) {
+                    const playTopBtn = document.createElement("button");
+                    playTopBtn.textContent = "▶ 播放热门";
+                    playTopBtn.style.cssText = "padding:5px 11px;border-radius:999px;border:none;background:#fa243c;color:#fff;cursor:pointer;font-size:11px;font-weight:600;flex-shrink:0;";
+                    playTopBtn.onclick = () => playDirectTrack(topSongs[0], topSongs, "artist");
+                    banner.appendChild(playTopBtn);
+                }
+                body.appendChild(banner);
+
+                const subBar = document.createElement("div");
+                subBar.style.cssText = "display:flex;align-items:center;gap:6px;padding:0 2px 2px;";
+                subBar.appendChild(makePill(`热门单曲 (${topSongs.length})`, curView.subTab !== "albums", () => {
+                    curView.subTab = "topSongs";
+                    renderSearchCard();
+                }));
+                subBar.appendChild(makePill(`专辑 (${albums.length})`, curView.subTab === "albums", () => {
+                    curView.subTab = "albums";
+                    renderSearchCard();
+                }));
+                body.appendChild(subBar);
+
+                if (curView.loading) {
+                    const msg = document.createElement("div");
+                    msg.style.cssText = "font-size:12px;opacity:0.75;padding:6px 2px;";
+                    msg.textContent = "正在加载歌手资料...";
+                    body.appendChild(msg);
+                } else if (curView.error) {
+                    const msg = document.createElement("div");
+                    msg.style.cssText = "font-size:12px;color:#f56c6c;padding:6px 2px;";
+                    msg.textContent = `加载失败: ${curView.error}`;
+                    body.appendChild(msg);
+                } else if (curView.subTab === "albums") {
+                    if (albums.length === 0) {
+                        const msg = document.createElement("div");
+                        msg.style.cssText = "font-size:12px;opacity:0.75;padding:6px 2px;";
+                        msg.textContent = "未找到该歌手的专辑。";
+                        body.appendChild(msg);
+                    } else {
+                        albums.forEach((alb) => body.appendChild(renderAlbumRow(alb)));
+                    }
+                } else {
+                    if (topSongs.length === 0) {
+                        const msg = document.createElement("div");
+                        msg.style.cssText = "font-size:12px;opacity:0.75;padding:6px 2px;";
+                        msg.textContent = "未找到该歌手的热门单曲。";
+                        body.appendChild(msg);
+                    } else {
+                        topSongs.forEach((t, idx) => {
+                            body.appendChild(renderSongRow(t, topSongs, "artist", String(idx + 1), true));
+                        });
+                    }
+                }
+            }
+
+            card.appendChild(body);
+            return;
+        }
+
+        if (searchCardTab !== "favorites") {
             if (!wsConnected || !bridgeStatus.ready) {
                 const msg = document.createElement("div");
                 msg.style.cssText = "font-size:12px;opacity:0.75;padding:6px 2px;";
@@ -3820,68 +4787,46 @@
             }
         }
 
+        if (searchCardTab === "artists") {
+            if (catalogSearchArtists.length === 0) {
+                const empty = document.createElement("div");
+                empty.style.cssText = "font-size:12px;opacity:0.75;padding:6px 2px;";
+                empty.textContent = lastSearchTerm ? "未找到匹配的 Apple Music 歌手。" : "在上方搜索框输入歌手名即可搜索 Apple Music 歌手。";
+                body.appendChild(empty);
+            } else {
+                catalogSearchArtists.forEach((artist) => body.appendChild(renderArtistRow(artist)));
+            }
+            card.appendChild(body);
+            return;
+        }
+
+        if (searchCardTab === "albums") {
+            if (catalogSearchAlbums.length === 0) {
+                const empty = document.createElement("div");
+                empty.style.cssText = "font-size:12px;opacity:0.75;padding:6px 2px;";
+                empty.textContent = lastSearchTerm ? "未找到匹配的 Apple Music 专辑。" : "在上方搜索框输入专辑名即可搜索 Apple Music 专辑。";
+                body.appendChild(empty);
+            } else {
+                catalogSearchAlbums.forEach((album) => body.appendChild(renderAlbumRow(album)));
+            }
+            card.appendChild(body);
+            return;
+        }
+
+        const activeList = searchCardTab === "favorites" ? favs : catalogSearchResults;
         if (activeList.length === 0) {
             const empty = document.createElement("div");
             empty.style.cssText = "font-size:12px;opacity:0.75;padding:6px 2px;";
             empty.textContent = searchCardTab === "favorites"
                 ? "还没有收藏歌曲，点击右侧 ♡ 即可添加到「我的 AM 喜欢」并同步到 Apple Music 资料库。"
-                : "在上方搜索框输入歌名或歌手即可直搜 Apple Music 曲库。";
+                : "在上方搜索框输入歌名、歌手或专辑即可直搜 Apple Music 曲库。";
             body.appendChild(empty);
             card.appendChild(body);
             return;
         }
 
         for (const item of activeList) {
-            const row = document.createElement("div");
-            const isPlayingThis = directAmActive && directTrack && String(directTrack.id) === String(item.id);
-            const loved = isFavorite(item.id);
-            row.style.cssText = `display:flex;align-items:center;gap:10px;padding:6px 8px;border-radius:8px;cursor:pointer;border:1px solid ${isPlayingThis ? "#fa243c" : "rgba(128,128,128,0.18)"};background:${isPlayingThis ? "rgba(250,36,60,0.14)" : "rgba(128,128,128,0.06)"};`;
-
-            if (item.artworkUrl) {
-                const img = document.createElement("img");
-                img.src = item.artworkUrl;
-                img.style.cssText = "width:34px;height:34px;border-radius:5px;object-fit:cover;flex-shrink:0;";
-                row.appendChild(img);
-            }
-
-            const meta = document.createElement("div");
-            meta.style.cssText = "min-width:0;flex:1;";
-            const tDiv = document.createElement("div");
-            tDiv.style.cssText = `font-weight:${isPlayingThis ? "700" : "600"};font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;`;
-            tDiv.textContent = item.name || "";
-            const sDiv = document.createElement("div");
-            sDiv.style.cssText = "font-size:11px;opacity:0.75;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;";
-            sDiv.textContent = `${item.artistName || ""} · ${item.albumName || ""}`;
-            meta.appendChild(tDiv);
-            meta.appendChild(sDiv);
-            row.appendChild(meta);
-
-            const durSpan = document.createElement("span");
-            durSpan.style.cssText = "font-size:11px;opacity:0.7;flex-shrink:0;";
-            durSpan.textContent = formatTime(item.durationSec);
-            row.appendChild(durSpan);
-
-            const playBtn = document.createElement("button");
-            playBtn.textContent = isPlayingThis ? "播放中" : "▶ 播放";
-            playBtn.style.cssText = `padding:3px 9px;border-radius:6px;border:none;cursor:pointer;font-size:11px;color:#fff;background:${isPlayingThis ? "#d91c32" : "#fa243c"};flex-shrink:0;`;
-            playBtn.onclick = (e) => {
-                e.stopPropagation();
-                playDirectTrack(item, activeList, searchCardTab === "favorites" ? "favorites" : "search");
-            };
-            row.appendChild(playBtn);
-
-            const heartBtn = document.createElement("button");
-            heartBtn.textContent = loved ? "♥" : "♡";
-            heartBtn.title = loved ? "取消喜欢" : "加入喜欢并同步到 Apple Music";
-            heartBtn.style.cssText = `background:none;border:none;cursor:pointer;font-size:16px;padding:0 4px;color:${loved ? "#fa243c" : "inherit"};opacity:${loved ? "1" : "0.75"};flex-shrink:0;`;
-            heartBtn.onclick = (e) => {
-                e.stopPropagation();
-                toggleFavorite(item);
-            };
-            row.appendChild(heartBtn);
-
-            row.onclick = () => playDirectTrack(item, activeList, searchCardTab === "favorites" ? "favorites" : "search");
-            body.appendChild(row);
+            body.appendChild(renderSongRow(item, activeList, searchCardTab === "favorites" ? "favorites" : "search"));
         }
 
         card.appendChild(body);
@@ -3914,13 +4859,16 @@
         if (kw && kw !== lastSearchTerm) {
             lastSearchTerm = kw;
             catalogSearchResults = [];
+            catalogSearchArtists = [];
+            catalogSearchAlbums = [];
+            searchDetailStack = [];
             if (searchDebounceTimer) clearTimeout(searchDebounceTimer);
             searchDebounceTimer = setTimeout(() => {
                 searchDebounceTimer = null;
                 triggerCatalogSearch(kw);
             }, 250);
             renderSearchCard();
-        } else if (kw && catalogSearchResults.length === 0 && !catalogSearching && !catalogSearchError && wsConnected && bridgeStatus.ready) {
+        } else if (kw && catalogSearchResults.length === 0 && catalogSearchArtists.length === 0 && catalogSearchAlbums.length === 0 && !catalogSearching && !catalogSearchError && wsConnected && bridgeStatus.ready) {
             triggerCatalogSearch(kw);
         }
     };
@@ -3958,6 +4906,25 @@
         setInterval(syncSearchCard, 600);
         window.addEventListener("hashchange", () => setTimeout(() => injectAmFavoritesIntoLikedPlaylist(true), 120));
         setInterval(() => injectAmFavoritesIntoLikedPlaylist(false), 700);
+        let likedSearchDebounce = null;
+        document.addEventListener("input", (e) => {
+            if (e.target?.matches?.(".m-plylist_playlist .u-sch input, .m-plylist-pl2 .u-sch input, input[placeholder*='搜索歌单']")) {
+                if (likedSearchDebounce) clearTimeout(likedSearchDebounce);
+                likedSearchDebounce = setTimeout(() => {
+                    likedSearchDebounce = null;
+                    injectAmFavoritesIntoLikedPlaylist(true);
+                }, 120);
+            }
+        }, true);
+        document.addEventListener("mousedown", (e) => {
+            if (!e.target?.closest?.("#am-context-menu")) closeAmContextMenu();
+        }, true);
+        document.addEventListener("scroll", closeAmContextMenu, true);
+        document.addEventListener("keydown", (e) => {
+            if (e.key === "Escape") closeAmContextMenu();
+        }, true);
+        window.addEventListener("hashchange", closeAmContextMenu);
+        window.addEventListener("blur", closeAmContextMenu);
 
         const attachLfpHook = () => {
             const lfp = window.loadedPlugins?.LibFrontendPlay;
@@ -4016,6 +4983,18 @@
 
         document.addEventListener("dblclick", (e) => {
             if (!e.isTrusted) return;
+            const disRow = e.target?.closest?.(".z-dis:not(.am-fav-item), .js-dis:not(.am-fav-item), .j-dis:not(.am-fav-item)");
+            if (disRow && isEnabled() && wsConnected && bridgeStatus.ready) {
+                if (e.target?.closest?.("a[href*='/artist'], a[href*='/album'], a[href*='/mv']")) return;
+                const { songId, fallbackName } = extractDisabledRowSongMeta(disRow);
+                if (songId) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.stopImmediatePropagation();
+                    playStandaloneGreySong(songId, fallbackName);
+                    return;
+                }
+            }
             const row = e.target?.closest?.("li.itm:not(.am-fav-item), .m-plylist .itm:not(.am-fav-item)");
             if (!row) return;
             lastUserDblClickNcmAt = Date.now();
@@ -4342,8 +5321,23 @@
             if (autoCacheCount > 0) {
                 btnRow.appendChild(makeBtn(`清除自动匹配缓存 (${autoCacheCount})`, false, () => clearAutoCache()));
             }
-            if (amActive && activeNcmSongId) {
-                btnRow.appendChild(makeBtn("重新搜索当前灰歌候选版本", false, () => playViaAppleMusic(activeNcmSongId, null, true)));
+            const useStandaloneGrey = Boolean(standaloneGreyContext && (directAmActive || !amActive));
+            if ((amActive && activeNcmSongId) || (useStandaloneGrey && standaloneGreyContext?.ncmSongId) || (activeSongMeta && activeNcmSongId && !directAmActive)) {
+                btnRow.appendChild(makeBtn("重新搜索当前灰歌候选版本", false, () => {
+                    if (useStandaloneGrey && standaloneGreyContext?.ncmSongId) {
+                        playStandaloneGreySong(standaloneGreyContext.ncmSongId, standaloneGreyContext.meta?.name || "", null, true);
+                        return;
+                    }
+                    if (!amActive) {
+                        pauseAllNativeAudio(true);
+                        amActive = true;
+                        amPlaying = true;
+                        setAudioOwner("am", "manualRescan");
+                        installAmProxyPlayer();
+                        startDesktopLyricLoop();
+                    }
+                    playViaAppleMusic(activeNcmSongId, null, true);
+                }));
             }
             btnRow.appendChild(makeBtn("导出备份", false, () => {
                 try {
@@ -4549,14 +5543,21 @@
             mixBox.appendChild(cooldownRow);
             root.appendChild(mixBox);
 
-            if (activeSongMeta) {
+            const displayMeta = useStandaloneGrey ? standaloneGreyContext.meta : activeSongMeta;
+            const displayTrackInfo = (useStandaloneGrey && directAmActive && directTrack)
+                ? { trackName: directTrack.name, artistName: directTrack.artistName }
+                : (useStandaloneGrey ? null : currentTrackInfo);
+            if (displayMeta) {
                 const curBox = document.createElement("div");
                 curBox.style.cssText = "margin-bottom:10px;padding:8px 10px;border-radius:6px;background:rgba(128,128,128,0.1);font-size:12px;";
-                curBox.textContent = `当前网易云歌曲：${activeSongMeta.name} - ${(activeSongMeta.artists || []).join(", ")}${currentTrackInfo ? `  ⇒  AM: ${currentTrackInfo.trackName} - ${currentTrackInfo.artistName}` : ""}`;
+                curBox.textContent = `当前网易云歌曲：${displayMeta.name} - ${(displayMeta.artists || []).join(", ")}${displayTrackInfo ? `  ⇒  AM: ${displayTrackInfo.trackName} - ${displayTrackInfo.artistName}` : ""}`;
                 root.appendChild(curBox);
             }
 
-            if (currentSearchResults.length > 0 && activeNcmSongId) {
+            const candResults = useStandaloneGrey ? standaloneGreyContext.results : currentSearchResults;
+            const candChosenId = useStandaloneGrey ? standaloneGreyContext.chosenId : chosenTrackId;
+            const candNcmId = useStandaloneGrey ? standaloneGreyContext.ncmSongId : activeNcmSongId;
+            if (candResults.length > 0 && candNcmId) {
                 const listTitle = document.createElement("div");
                 listTitle.style.cssText = "font-weight:600;margin-bottom:6px;font-size:12px;";
                 listTitle.textContent = "Apple Music 候选版本（点击可切换并记住该歌曲的对应版本）：";
@@ -4564,9 +5565,9 @@
 
                 const list = document.createElement("div");
                 list.style.cssText = "display:flex;flex-direction:column;gap:6px;max-height:260px;overflow-y:auto;";
-                for (const item of currentSearchResults) {
+                for (const item of candResults) {
                     const row = document.createElement("div");
-                    const isChosen = String(item.id) === String(chosenTrackId);
+                    const isChosen = String(item.id) === String(candChosenId);
                     row.style.cssText = `display:flex;align-items:center;justify-content:space-between;padding:6px 10px;border-radius:6px;cursor:pointer;border:1px solid ${isChosen ? "#fa243c" : "rgba(128,128,128,0.25)"};background:${isChosen ? "rgba(250,36,60,0.12)" : "transparent"};`;
                     const infoDiv = document.createElement("div");
                     infoDiv.innerHTML = `<div style="font-weight:${isChosen ? "700" : "500"};">${escHtml(item.name)}</div><div style="font-size:11px;opacity:0.78;">${escHtml(item.artistName)} · ${escHtml(item.albumName)} · ${escHtml(normalizeDurationSec(item.durationSec))}s</div>`;
@@ -4576,10 +5577,23 @@
                     row.appendChild(infoDiv);
                     row.appendChild(tag);
                     row.onclick = () => {
-                        setManualTrack(activeNcmSongId, item.id);
+                        setManualTrack(candNcmId, item.id);
+                        if (useStandaloneGrey) {
+                            standaloneGreyContext.chosenId = String(item.id);
+                            playDirectTrack(item, [item], "grey-direct", true);
+                            notifyConfigUI();
+                            return;
+                        }
+                        if (!amActive) {
+                            pauseAllNativeAudio(true);
+                            amActive = true;
+                            amPlaying = true;
+                            setAudioOwner("am", "manualCandidateSwitch");
+                            installAmProxyPlayer();
+                            startDesktopLyricLoop();
+                        }
                         chosenTrackId = item.id;
-                        amActive = true;
-                        playViaAppleMusic(activeNcmSongId, item.id);
+                        playViaAppleMusic(candNcmId, item.id);
                     };
                     list.appendChild(row);
                 }

@@ -22,7 +22,8 @@ internal static class Program
 
     private static readonly HttpClient SharedHttp = new(new SocketsHttpHandler
     {
-        AutomaticDecompression = DecompressionMethods.All
+        AutomaticDecompression = DecompressionMethods.All,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(5)
     })
     {
         Timeout = TimeSpan.FromSeconds(8)
@@ -513,17 +514,26 @@ internal static class Program
             var krcLines = await krcTask;
             var (ncmLrc, ncmTlyric, ncmRomalrc) = await ncmTask;
 
+            var hasData = krcLines.Count > 0 ||
+                          !string.IsNullOrWhiteSpace(ncmLrc) ||
+                          !string.IsNullOrWhiteSpace(ncmTlyric) ||
+                          !string.IsNullOrWhiteSpace(ncmRomalrc);
+
             var json = JsonSerializer.Serialize(new
             {
                 ok = true,
+                hasData,
                 krcLines,
                 ncmLrc,
                 ncmTlyric,
                 ncmRomalrc
             });
 
-            if (LyricEnrichCache.Count > 200) LyricEnrichCache.Clear();
-            LyricEnrichCache[cacheKey] = json;
+            if (hasData)
+            {
+                if (LyricEnrichCache.Count > 200) LyricEnrichCache.Clear();
+                LyricEnrichCache[cacheKey] = json;
+            }
             return Results.Content(json, "application/json; charset=utf-8");
         });
 

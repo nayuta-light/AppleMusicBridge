@@ -34,6 +34,7 @@ public sealed class BridgeForm : Form
     private bool _exiting;
     private string _userDataFolder = "";
     private string _savedStorefront = "us";
+    private bool _hasSavedStorefront;
     private DateTime _lastAutoRecoverUtc = DateTime.MinValue;
 
     private string GetHomeUrl() =>
@@ -42,12 +43,16 @@ public sealed class BridgeForm : Form
     private static bool IsAppleAuthHost(string host)
     {
         return host.Equals("idmsa.apple.com", StringComparison.OrdinalIgnoreCase) ||
+               host.EndsWith(".idmsa.apple.com", StringComparison.OrdinalIgnoreCase) ||
                host.Equals("appleid.apple.com", StringComparison.OrdinalIgnoreCase) ||
+               host.EndsWith(".appleid.apple.com", StringComparison.OrdinalIgnoreCase) ||
                host.Equals("auth.apple.com", StringComparison.OrdinalIgnoreCase) ||
+               host.EndsWith(".auth.apple.com", StringComparison.OrdinalIgnoreCase) ||
                host.Equals("signin.apple.com", StringComparison.OrdinalIgnoreCase) ||
                host.Equals("gsa.apple.com", StringComparison.OrdinalIgnoreCase) ||
                host.Equals("iforgot.apple.com", StringComparison.OrdinalIgnoreCase) ||
                host.Equals("account.apple.com", StringComparison.OrdinalIgnoreCase) ||
+               host.EndsWith(".account.apple.com", StringComparison.OrdinalIgnoreCase) ||
                host.Equals("appleid.cdn-apple.com", StringComparison.OrdinalIgnoreCase);
     }
 
@@ -189,7 +194,7 @@ public sealed class BridgeForm : Form
     private static bool IsValidStorefront(string? sf) =>
         sf is { Length: 2 } && char.IsAsciiLetter(sf[0]) && char.IsAsciiLetter(sf[1]);
 
-    private static string LoadSavedStorefront(string userDataFolder)
+    private static bool TryLoadSavedStorefront(string userDataFolder, out string storefront)
     {
         try
         {
@@ -199,14 +204,16 @@ public sealed class BridgeForm : Form
                 var saved = File.ReadAllText(path).Trim().ToLowerInvariant();
                 if (IsValidStorefront(saved))
                 {
-                    return saved;
+                    storefront = saved;
+                    return true;
                 }
             }
         }
         catch
         {
         }
-        return "us";
+        storefront = "us";
+        return false;
     }
 
     private static void SaveStorefront(string userDataFolder, string sf)
@@ -230,9 +237,9 @@ public sealed class BridgeForm : Form
         {
             _userDataFolder = ResolveUserDataFolder();
             Directory.CreateDirectory(_userDataFolder);
-            _savedStorefront = LoadSavedStorefront(_userDataFolder);
+            _hasSavedStorefront = TryLoadSavedStorefront(_userDataFolder, out _savedStorefront);
             Storefront = _savedStorefront;
-            var options = new CoreWebView2EnvironmentOptions("--autoplay-policy=no-user-gesture-required");
+            var options = new CoreWebView2EnvironmentOptions("--autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding --disable-features=CalculateNativeWinOcclusion");
             var env = await CoreWebView2Environment.CreateAsync(null, _userDataFolder, options);
 
             await _webView.EnsureCoreWebView2Async(env);
@@ -260,7 +267,7 @@ public sealed class BridgeForm : Form
                     UpdateStatusLabel($"已拦截外部页面跳转: {uri.Host}");
                     return;
                 }
-                if (IsMusicHost(uri.Host) && IsValidStorefront(_savedStorefront) &&
+                if (_hasSavedStorefront && IsMusicHost(uri.Host) && IsValidStorefront(_savedStorefront) &&
                     !_savedStorefront.Equals("cn", StringComparison.OrdinalIgnoreCase))
                 {
                     var seg = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
@@ -612,6 +619,7 @@ public sealed class BridgeForm : Form
                     var sfVerified = root.TryGetProperty("storefrontVerified", out var sv) && sv.ValueKind == JsonValueKind.True;
                     if (Authorized && sfVerified && IsValidStorefront(Storefront))
                     {
+                        _hasSavedStorefront = true;
                         _savedStorefront = Storefront.ToLowerInvariant();
                         SaveStorefront(_userDataFolder, _savedStorefront);
                     }

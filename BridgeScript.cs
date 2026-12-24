@@ -12,8 +12,17 @@ public static class BridgeScript
   let activeSongId = null;
   let lastProgressSent = 0;
   let endedSentForSong = null;
-  let savedVolume = 0.8;
+  let savedVolume = 0.52;
   let listenersAttached = false;
+
+  const applyCmdVolume = (cmd) => {
+    if (typeof cmd?.volume === 'number' && Number.isFinite(cmd.volume)) {
+      savedVolume = Math.max(0, Math.min(1, cmd.volume));
+      if (music) {
+        try { music.volume = savedVolume; } catch {}
+      }
+    }
+  };
   let accountStorefront = null;
   let storefrontFetched = false;
   let isSeeking = false;
@@ -161,13 +170,30 @@ public static class BridgeScript
     });
   };
 
+  const normRaw = (s) => {
+    if (!s) return '';
+    return String(s).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  };
+
   const norm = (s) => {
     if (!s) return '';
-    return String(s)
+    const stripped = String(s)
       .toLowerCase()
       .replace(/[\(\[（【][^)\]）】]*[\)\]）】]/g, ' ')
       .replace(/[^\p{L}\p{N}]+/gu, ' ')
       .trim();
+    return stripped || normRaw(s);
+  };
+
+  const hasCjkOrKanaOrHangul = (s) => /[\u3040-\u9FFF\uAC00-\uD7AF]/.test(String(s || ''));
+
+  const isFuzzySubstringMatch = (a, b) => {
+    if (!a || !b) return false;
+    const shortStr = a.length <= b.length ? a : b;
+    const longStr = a.length <= b.length ? b : a;
+    if (!longStr.includes(shortStr)) return false;
+    if (shortStr.length >= 3 || hasCjkOrKanaOrHangul(shortStr)) return true;
+    return longStr.split(' ').includes(shortStr);
   };
 
   const rawHasPenaltyWord = (s) => /(live|remix|instrumental|karaoke|cover|伴奏|翻唱|\bdj\b)/i.test(String(s || ''));
@@ -175,27 +201,46 @@ public static class BridgeScript
   const scoreCandidate = (item, req) => {
     const attr = item?.attributes || {};
     const cName = norm(attr.name);
+    const cNameRaw = normRaw(attr.name);
     const cArtist = norm(attr.artistName);
+    const cArtistRaw = normRaw(attr.artistName);
     const cAlbum = norm(attr.albumName);
     const qName = norm(req.name);
-    const qArtists = (req.artists || []).map(norm).filter(Boolean);
+    const qNameRaw = normRaw(req.name);
+    const qArtistList = Array.isArray(req.artists) ? req.artists : (req.artists ? [req.artists] : []);
+    const qArtists = qArtistList.map((a) => ({ n: norm(a), r: normRaw(a) })).filter((x) => x.n || x.r);
     const qAlbum = norm(req.album);
 
-    let score = 0;
-
-    if (qName && cName) {
-      if (cName === qName) score += 40;
-      else if (cName.includes(qName) || qName.includes(cName)) score += 24;
+    let titleScore = 0;
+    if ((qName && cName && cName === qName) || (qNameRaw && cNameRaw && cNameRaw === qNameRaw)) {
+      titleScore = 40;
+    } else if (isFuzzySubstringMatch(cName, qName) || isFuzzySubstringMatch(cNameRaw, qNameRaw)) {
+      titleScore = 24;
     }
 
-    if (qArtists.length > 0 && cArtist) {
-      const exactArtist = qArtists.some((a) => cArtist === a || cArtist.includes(a) || a.includes(cArtist));
-      if (exactArtist) score += 30;
+    let artistMatched = false;
+    if (qArtists.length > 0 && (cArtist || cArtistRaw)) {
+      artistMatched = qArtists.some(({ n, r }) => {
+        if ((n && cArtist && cArtist === n) || (r && cArtistRaw && cArtistRaw === r)) return true;
+        const testInclude = (cand, q) => {
+          if (!cand || !q) return false;
+          if (cand.includes(q) && (q.length >= 2 || hasCjkOrKanaOrHangul(q))) return true;
+          if (q.includes(cand) && (cand.length >= 2 || hasCjkOrKanaOrHangul(cand))) return true;
+          return false;
+        };
+        return testInclude(cArtist, n) || testInclude(cArtistRaw, r);
+      });
     }
+
+    if (titleScore === 0 && !artistMatched) {
+      return -100;
+    }
+
+    let score = titleScore + (artistMatched ? 30 : 0);
 
     if (qAlbum && cAlbum) {
       if (cAlbum === qAlbum) score += 20;
-      else if (cAlbum.includes(qAlbum) || qAlbum.includes(cAlbum)) score += 10;
+      else if (isFuzzySubstringMatch(cAlbum, qAlbum)) score += 10;
     }
 
     const durSec = (attr.durationInMillis || 0) / 1000;
@@ -204,6 +249,9 @@ public static class BridgeScript
       if (diff <= 3) score += 25;
       else if (diff <= 8) score += 12;
       else if (diff > 25) score -= 15;
+      if (!artistMatched && qArtists.length > 0 && diff > 12) {
+        score -= 20;
+      }
     }
 
     if (!rawHasPenaltyWord(req.name) && rawHasPenaltyWord(attr.name)) {
@@ -228,6 +276,48 @@ public static class BridgeScript
       artistName: attr.artistName || '',
       albumName: attr.albumName || '',
       durationSec: Math.round(toDurationSec((attr.durationInMillis || 0) / 1000, attr.durationInMillis)),
+      trackNumber: Number(attr.trackNumber || 0),
+      discNumber: Number(attr.discNumber || 1),
+      artworkUrl,
+      artworkLargeUrl
+    };
+  };
+
+  const formatArtistResult = (item) => {
+    const attr = item?.attributes || {};
+    const rawArtworkUrl = attr.artwork?.url || '';
+    const artworkUrl = rawArtworkUrl
+      ? rawArtworkUrl.replace('{w}', '120').replace('{h}', '120')
+      : '';
+    const genres = Array.isArray(attr.genreNames)
+      ? attr.genreNames.filter((g) => g && g !== '音乐' && String(g).toLowerCase() !== 'music').slice(0, 3)
+      : [];
+    return {
+      id: String(item?.id || ''),
+      name: attr.name || '',
+      genres,
+      artworkUrl
+    };
+  };
+
+  const formatAlbumResult = (item) => {
+    const attr = item?.attributes || {};
+    const rawArtworkUrl = attr.artwork?.url || '';
+    const artworkUrl = rawArtworkUrl
+      ? rawArtworkUrl.replace('{w}', '120').replace('{h}', '120')
+      : '';
+    const artworkLargeUrl = rawArtworkUrl
+      ? rawArtworkUrl.replace('{w}', '600').replace('{h}', '600')
+      : '';
+    const relArtistId = item?.relationships?.artists?.data?.[0]?.id;
+    return {
+      id: String(item?.id || ''),
+      name: attr.name || '',
+      artistName: attr.artistName || '',
+      artistId: relArtistId ? String(relArtistId) : '',
+      trackCount: Number(attr.trackCount || 0),
+      releaseDate: String(attr.releaseDate || ''),
+      isSingle: !!attr.isSingle,
       artworkUrl,
       artworkLargeUrl
     };
@@ -262,6 +352,7 @@ public static class BridgeScript
     try {
       const doc = new DOMParser().parseFromString(ttml, 'text/xml');
       const ps = Array.from(doc.getElementsByTagName('p'));
+      const cjkRe = /[\p{Unified_Ideograph}\u3040-\u309F\u30A0-\u30FF]/u;
       const lines = [];
       for (const p of ps) {
         const beginAttr = p.getAttribute('begin');
@@ -277,7 +368,7 @@ public static class BridgeScript
             const txt = node.nodeValue || '';
             if (txt) {
               origParts.push(txt);
-              if (/^\s+$/.test(txt) && dynamicLyric.length > 0 && !/\s$/.test(dynamicLyric[dynamicLyric.length - 1].word)) {
+              if (/^\s+/.test(txt) && dynamicLyric.length > 0 && !/\s$/.test(dynamicLyric[dynamicLyric.length - 1].word)) {
                 dynamicLyric[dynamicLyric.length - 1].word += ' ';
               }
             }
@@ -295,6 +386,14 @@ public static class BridgeScript
             if (r) romanParts.push(r);
             return;
           }
+          if (role === 'x-bg') {
+            if (origParts.length > 0 && !/\s$/.test(origParts[origParts.length - 1])) {
+              origParts.push(' ');
+            }
+            if (dynamicLyric.length > 0 && !/\s$/.test(dynamicLyric[dynamicLyric.length - 1].word)) {
+              dynamicLyric[dynamicLyric.length - 1].word += ' ';
+            }
+          }
           const spanBegin = node.getAttribute && node.getAttribute('begin');
           const tag = (node.localName || node.nodeName || '').toLowerCase();
           if (tag === 'span' && spanBegin && (!node.children || node.children.length === 0)) {
@@ -303,12 +402,16 @@ public static class BridgeScript
             const wEnd = spanEnd ? parseTtmlTime(spanEnd) : wStart;
             const wText = node.textContent || '';
             origParts.push(wText);
-            if (wText) {
+            if (/^\s/.test(wText) && dynamicLyric.length > 0 && !/\s$/.test(dynamicLyric[dynamicLyric.length - 1].word)) {
+              dynamicLyric[dynamicLyric.length - 1].word += ' ';
+            }
+            const wordTrimStart = wText.replace(/^\s+/, '');
+            if (wordTrimStart) {
               dynamicLyric.push({
                 time: wStart,
-                duration: Math.max(0, wEnd - wStart),
+                duration: Math.max(1, wEnd - wStart),
                 flag: 0,
-                word: wText
+                word: wordTrimStart
               });
             }
             return;
@@ -334,6 +437,28 @@ public static class BridgeScript
         if (translatedLyric) entry.translatedLyric = translatedLyric;
         if (romanLyric) entry.romanLyric = romanLyric;
         if (dynamicLyric.length > 0) {
+          for (let wi = 0; wi < dynamicLyric.length; wi++) {
+            const w = dynamicLyric[wi];
+            if (cjkRe.test(w.word)) w.isCJK = true;
+            if (/\s$/.test(w.word)) w.endsWithSpace = true;
+          }
+          const phraseBreaks = [-1];
+          for (let wi = 0; wi < dynamicLyric.length - 1; wi++) {
+            const w = dynamicLyric[wi];
+            if ((w.endsWithSpace && !/[a-zA-Z]/.test(w.word)) || /[,.，。!?？、；：…—~～·‘’“”]/.test(w.word)) {
+              phraseBreaks.push(wi);
+            }
+          }
+          phraseBreaks.push(dynamicLyric.length - 1);
+          for (let bi = phraseBreaks.length - 1; bi >= 1; bi--) {
+            for (let wi = phraseBreaks[bi]; wi > phraseBreaks[bi - 1]; wi--) {
+              const trimmed = dynamicLyric[wi].word.trim();
+              if (trimmed && !/^[\p{P}\p{S}]+$/u.test(trimmed)) {
+                if (dynamicLyric[wi].duration >= 1000) dynamicLyric[wi].trailing = true;
+                break;
+              }
+            }
+          }
           entry.dynamicLyric = dynamicLyric;
           entry.dynamicLyricTime = time;
         }
@@ -353,7 +478,7 @@ public static class BridgeScript
     }
     const sf = getStorefront(music);
     let lines = [];
-    for (const endpoint of ['lyrics', 'syllable-lyrics']) {
+    for (const endpoint of ['syllable-lyrics', 'lyrics']) {
       try {
         const resp = await music.api.music('/v1/catalog/' + sf + '/songs/' + trackId + '/' + endpoint);
         const item = resp?.data?.data?.[0] || resp?.data?.[0] || null;
@@ -362,6 +487,7 @@ public static class BridgeScript
         if (lines.length > 0) break;
       } catch {}
     }
+    if (activeSongId && songId && activeSongId !== songId) return;
     post({
       event: 'directLyrics',
       songId,
@@ -497,10 +623,12 @@ public static class BridgeScript
     }
     if (!items || items.length === 0) return null;
 
+    const MIN_MATCH_SCORE = 35;
     const scored = items.map((it) => ({ item: it, score: scoreCandidate(it, cmd) }));
     scored.sort((a, b) => b.score - a.score);
     return {
-      chosen: scored[0].item,
+      chosen: scored[0].score >= MIN_MATCH_SCORE ? scored[0].item : null,
+      bestScore: scored[0].score,
       formattedResults: scored.map((s) => formatResult(s.item)),
       artistsStr
     };
@@ -575,6 +703,10 @@ public static class BridgeScript
 
     const reqSeq = ++playReqSeq;
     lastPlayError = null;
+    applyCmdVolume(cmd);
+    if (cmd.forceSearch && songId) {
+      prefetchCache.delete(songId);
+    }
     activeSongId = null;
     endedSentForSong = null;
     pendingSeekTime = null;
@@ -622,26 +754,35 @@ public static class BridgeScript
       }
 
       if (cmd.manualTrackId) {
-        const trackId = String(cmd.manualTrackId);
-        await music.setQueue({ song: trackId, startPlaying: false });
-        if (await abortIfStale(reqSeq)) return;
-        activeSongId = songId;
-        try { music.volume = savedVolume; } catch {}
-        await music.play();
-        if (await abortIfStale(reqSeq)) return;
-        schedulePlayWatchdog(trackId);
-        const item = music.nowPlayingItem;
-        const dur = toDurationSec(music.currentPlaybackDuration, (item?.attributes?.durationInMillis || 0) / 1000, item?.playbackDuration, cmd.durationSec);
-        post({
-          event: 'loaded',
-          songId,
-          trackId,
-          trackName: item?.title || item?.attributes?.name || cmd.name || '',
-          artistName: item?.artistName || item?.attributes?.artistName || (cmd.artists || []).join(', '),
-          duration: dur
-        });
-        fetchAndSendDirectLyrics(songId, trackId);
-        return;
+        try {
+          const trackId = String(cmd.manualTrackId);
+          await music.setQueue({ song: trackId, startPlaying: false });
+          if (await abortIfStale(reqSeq)) return;
+          activeSongId = songId;
+          try { music.volume = savedVolume; } catch {}
+          await music.play();
+          if (await abortIfStale(reqSeq)) return;
+          schedulePlayWatchdog(trackId);
+          const item = music.nowPlayingItem;
+          const dur = toDurationSec(music.currentPlaybackDuration, (item?.attributes?.durationInMillis || 0) / 1000, item?.playbackDuration, cmd.durationSec);
+          post({
+            event: 'loaded',
+            songId,
+            trackId,
+            trackName: item?.title || item?.attributes?.name || cmd.name || '',
+            artistName: item?.artistName || item?.attributes?.artistName || (cmd.artists || []).join(', '),
+            duration: dur
+          });
+          fetchAndSendDirectLyrics(songId, trackId);
+          return;
+        } catch (manualErr) {
+          if (cmd.isAutoCached) {
+            if (songId) prefetchCache.delete(songId);
+            activeSongId = null;
+          } else {
+            throw manualErr;
+          }
+        }
       }
 
       let result = null;
@@ -655,19 +796,21 @@ public static class BridgeScript
       }
       if (reqSeq !== playReqSeq) return;
 
+      if (result && Array.isArray(result.formattedResults) && result.formattedResults.length > 0) {
+        post({
+          event: 'searchResults',
+          songId,
+          chosenId: result.chosen ? String(result.chosen.id) : null,
+          results: result.formattedResults
+        });
+      }
+
       if (!result || !result.chosen) {
-        post({ event: 'notFound', songId, reason: 'No search results on Apple Music' });
+        post({ event: 'notFound', songId, reason: 'No high-confidence match on Apple Music' });
         return;
       }
 
-      const { chosen, formattedResults, artistsStr } = result;
-
-      post({
-        event: 'searchResults',
-        songId,
-        chosenId: String(chosen.id),
-        results: formattedResults
-      });
+      const { chosen, artistsStr } = result;
 
       await music.setQueue({ song: String(chosen.id), startPlaying: false });
       if (await abortIfStale(reqSeq)) return;
@@ -706,11 +849,11 @@ public static class BridgeScript
     const term = String(cmd.term || '').trim();
     const reqId = cmd.reqId || null;
     if (!music) {
-      post({ event: 'catalogSearchResult', reqId, term, results: [], error: 'MusicKit not ready' });
+      post({ event: 'catalogSearchResult', reqId, term, results: [], songs: [], artists: [], albums: [], error: 'MusicKit not ready' });
       return;
     }
     if (!term) {
-      post({ event: 'catalogSearchResult', reqId, term, storefront: getStorefront(music), results: [] });
+      post({ event: 'catalogSearchResult', reqId, term, storefront: getStorefront(music), results: [], songs: [], artists: [], albums: [] });
       return;
     }
     try {
@@ -720,16 +863,22 @@ public static class BridgeScript
       const sf = getStorefront(music);
       const resp = await music.api.music(`/v1/catalog/${sf}/search`, {
         term,
-        types: 'songs',
+        types: 'songs,artists,albums',
         limit: cmd.limit || 12
       });
-      const items = resp?.data?.results?.songs?.data || resp?.results?.songs?.data || [];
+      const resRoot = resp?.data?.results || resp?.results || {};
+      const songs = (resRoot.songs?.data || []).map(formatResult);
+      const artists = (resRoot.artists?.data || []).map(formatArtistResult);
+      const albums = (resRoot.albums?.data || []).map(formatAlbumResult);
       post({
         event: 'catalogSearchResult',
         reqId,
         term,
         storefront: sf,
-        results: items.map(formatResult)
+        results: songs,
+        songs,
+        artists,
+        albums
       });
     } catch (err) {
       post({
@@ -738,7 +887,167 @@ public static class BridgeScript
         term,
         storefront: getStorefront(music),
         results: [],
+        songs: [],
+        artists: [],
+        albums: [],
         error: String(err?.message || err || 'Search failed')
+      });
+    }
+  };
+
+  const handleGetAlbumDetail = async (cmd) => {
+    const albumId = String(cmd.albumId || '').trim();
+    const reqId = cmd.reqId || null;
+    if (!music || !albumId) {
+      post({
+        event: 'albumDetailResult',
+        reqId,
+        albumId,
+        album: null,
+        tracks: [],
+        error: !music ? 'MusicKit not ready' : 'Missing albumId'
+      });
+      return;
+    }
+    try {
+      if (!accountStorefront && music.isAuthorized) {
+        await refreshAccountStorefront(music);
+      }
+      const sf = getStorefront(music);
+      let resp = null;
+      try {
+        resp = await music.api.music('/v1/catalog/' + sf + '/albums/' + encodeURIComponent(albumId), {
+          include: 'artists,tracks'
+        });
+      } catch {
+        resp = await music.api.music('/v1/catalog/' + sf + '/albums/' + encodeURIComponent(albumId));
+      }
+      const albumItem = resp?.data?.data?.[0] || resp?.data?.[0] || null;
+      if (!albumItem) {
+        post({ event: 'albumDetailResult', reqId, albumId, album: null, tracks: [], error: 'Album not found' });
+        return;
+      }
+      const album = formatAlbumResult(albumItem);
+      let rawTracks = albumItem?.relationships?.tracks?.data || [];
+      let nextUrl = albumItem?.relationships?.tracks?.next || '';
+      let guard = 0;
+      while (nextUrl && guard < 5) {
+        guard++;
+        try {
+          const page = await music.api.music(nextUrl);
+          const more = page?.data?.data || page?.data || [];
+          if (Array.isArray(more) && more.length > 0) {
+            rawTracks = rawTracks.concat(more);
+          }
+          nextUrl = page?.data?.next || page?.next || '';
+        } catch {
+          break;
+        }
+      }
+      const tracks = rawTracks
+        .filter((it) => it && it.id && (!it.type || it.type === 'songs'))
+        .map((it) => {
+          const t = formatResult(it);
+          return {
+            ...t,
+            albumName: t.albumName || album.name,
+            artworkUrl: t.artworkUrl || album.artworkUrl,
+            artworkLargeUrl: t.artworkLargeUrl || album.artworkLargeUrl
+          };
+        });
+      post({ event: 'albumDetailResult', reqId, albumId, album, tracks });
+    } catch (err) {
+      post({
+        event: 'albumDetailResult',
+        reqId,
+        albumId,
+        album: null,
+        tracks: [],
+        error: String(err?.message || err || 'Failed to load album')
+      });
+    }
+  };
+
+  const handleGetArtistDetail = async (cmd) => {
+    const artistId = String(cmd.artistId || '').trim();
+    const reqId = cmd.reqId || null;
+    if (!music || !artistId) {
+      post({
+        event: 'artistDetailResult',
+        reqId,
+        artistId,
+        artist: null,
+        topSongs: [],
+        albums: [],
+        error: !music ? 'MusicKit not ready' : 'Missing artistId'
+      });
+      return;
+    }
+    try {
+      if (!accountStorefront && music.isAuthorized) {
+        await refreshAccountStorefront(music);
+      }
+      const sf = getStorefront(music);
+      const [artistRes, albumsRes] = await Promise.allSettled([
+        music.api.music('/v1/catalog/' + sf + '/artists/' + encodeURIComponent(artistId), {
+          views: 'top-songs'
+        }),
+        music.api.music('/v1/catalog/' + sf + '/artists/' + encodeURIComponent(artistId) + '/albums', {
+          limit: 30
+        })
+      ]);
+      let artistItem = null;
+      if (artistRes.status === 'fulfilled') {
+        artistItem = artistRes.value?.data?.data?.[0] || artistRes.value?.data?.[0] || null;
+      }
+      if (!artistItem) {
+        try {
+          const fallback = await music.api.music('/v1/catalog/' + sf + '/artists/' + encodeURIComponent(artistId));
+          artistItem = fallback?.data?.data?.[0] || fallback?.data?.[0] || null;
+        } catch {}
+      }
+      let topSongsRaw = artistItem?.views?.['top-songs']?.data || [];
+      if (!Array.isArray(topSongsRaw) || topSongsRaw.length === 0) {
+        try {
+          const sRes = await music.api.music('/v1/catalog/' + sf + '/artists/' + encodeURIComponent(artistId) + '/songs', {
+            limit: 25
+          });
+          topSongsRaw = sRes?.data?.data || sRes?.data || [];
+        } catch {
+          topSongsRaw = [];
+        }
+      }
+      const albumsRawAll = albumsRes.status === 'fulfilled'
+        ? (albumsRes.value?.data?.data || albumsRes.value?.data || [])
+        : [];
+      const seenAlbumIds = new Set();
+      const albums = [];
+      for (const it of (Array.isArray(albumsRawAll) ? albumsRawAll : [])) {
+        if (!it || !it.id) continue;
+        const aid = String(it.id);
+        if (seenAlbumIds.has(aid)) continue;
+        seenAlbumIds.add(aid);
+        albums.push(formatAlbumResult(it));
+      }
+      post({
+        event: 'artistDetailResult',
+        reqId,
+        artistId,
+        artist: artistItem
+          ? formatArtistResult(artistItem)
+          : { id: artistId, name: cmd.artistName || '', genres: [], artworkUrl: '' },
+        topSongs: (Array.isArray(topSongsRaw) ? topSongsRaw : []).map(formatResult),
+        albums
+      });
+    } catch (err) {
+      post({
+        event: 'artistDetailResult',
+        reqId,
+        artistId,
+        artist: null,
+        topSongs: [],
+        albums: [],
+        error: String(err?.message || err || 'Failed to load artist')
       });
     }
   };
@@ -760,6 +1069,7 @@ public static class BridgeScript
 
     const reqSeq = ++playReqSeq;
     lastPlayError = null;
+    applyCmdVolume(cmd);
     const targetSongId = 'am:' + trackId;
     activeSongId = null;
     endedSentForSong = null;
@@ -852,6 +1162,99 @@ public static class BridgeScript
     }
   };
 
+  const handleMatchSong = async (cmd) => {
+    const reqId = cmd.reqId || null;
+    const songId = cmd.songId != null ? String(cmd.songId) : null;
+    if (!music || !music.isAuthorized) {
+      post({
+        event: 'matchSongResult',
+        reqId,
+        songId,
+        chosen: null,
+        results: [],
+        error: !music ? 'notReady' : 'notAuthorized'
+      });
+      return;
+    }
+
+    try {
+      if (cmd.forceSearch && songId) {
+        prefetchCache.delete(songId);
+      }
+
+      if (cmd.manualTrackId) {
+        const tid = String(cmd.manualTrackId);
+        if (!accountStorefront) {
+          await refreshAccountStorefront(music);
+        }
+        const sf = getStorefront(music);
+        try {
+          const resp = await music.api.music('/v1/catalog/' + sf + '/songs/' + encodeURIComponent(tid));
+          const item = resp?.data?.data?.[0] || resp?.data?.[0] || null;
+          if (item) {
+            const formatted = formatResult(item);
+            post({
+              event: 'matchSongResult',
+              reqId,
+              songId,
+              chosen: formatted,
+              results: [formatted]
+            });
+            return;
+          }
+        } catch {}
+
+        if (!cmd.isAutoCached) {
+          const fallback = {
+            id: tid,
+            name: cmd.name || '',
+            artistName: Array.isArray(cmd.artists) ? cmd.artists.join(' / ') : (cmd.artistName || ''),
+            albumName: cmd.album || cmd.albumName || '',
+            durationSec: Math.round(toDurationSec(cmd.durationSec)),
+            artworkUrl: cmd.artworkUrl || '',
+            artworkLargeUrl: cmd.artworkLargeUrl || cmd.artworkUrl || ''
+          };
+          post({
+            event: 'matchSongResult',
+            reqId,
+            songId,
+            chosen: fallback,
+            results: [fallback]
+          });
+          return;
+        }
+        if (songId) prefetchCache.delete(songId);
+      }
+
+      let result = null;
+      if (!cmd.forceSearch && songId && prefetchCache.has(songId)) {
+        result = await prefetchCache.get(songId);
+      }
+      if (!result) {
+        const p = searchAndScoreSong(cmd).catch(() => null);
+        if (songId) cachePrefetchPromise(songId, p);
+        result = await p;
+      }
+
+      post({
+        event: 'matchSongResult',
+        reqId,
+        songId,
+        chosen: result?.chosen ? formatResult(result.chosen) : null,
+        results: result?.formattedResults || []
+      });
+    } catch (err) {
+      post({
+        event: 'matchSongResult',
+        reqId,
+        songId,
+        chosen: null,
+        results: [],
+        error: String(err?.message || err || 'Match failed')
+      });
+    }
+  };
+
   const handleLoveTrack = async (cmd) => {
     const trackId = cmd.trackId != null ? String(cmd.trackId) : '';
     const reqId = cmd.reqId || null;
@@ -905,11 +1308,20 @@ public static class BridgeScript
         case 'playSong':
           await handlePlaySong(cmd);
           break;
+        case 'matchSong':
+          await handleMatchSong(cmd);
+          break;
         case 'prefetchSong':
           handlePrefetchSong(cmd);
           break;
         case 'searchCatalog':
           await handleSearchCatalog(cmd);
+          break;
+        case 'getAlbumDetail':
+          await handleGetAlbumDetail(cmd);
+          break;
+        case 'getArtistDetail':
+          await handleGetArtistDetail(cmd);
           break;
         case 'playDirect':
           await handlePlayDirect(cmd);
@@ -918,6 +1330,7 @@ public static class BridgeScript
           await handleLoveTrack(cmd);
           break;
         case 'play':
+          applyCmdVolume(cmd);
           userPaused = false;
           endedSentForSong = null;
           if (music) {
