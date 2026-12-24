@@ -31,7 +31,82 @@ public static class BridgeScript
   let userPaused = false;
   let playReqSeq = 0;
   let lastPlayError = null;
+  let lastLyricsDebug = null;
+  let currentMediaMeta = null;
+  let lastMediaPosSent = 0;
   const prefetchCache = new Map();
+
+  const installMediaSessionHandlers = () => {
+    try {
+      if (!navigator.mediaSession || typeof navigator.mediaSession.setActionHandler !== 'function') return;
+      const bind = (action, fn) => {
+        try { navigator.mediaSession.setActionHandler(action, fn); } catch {}
+      };
+      bind('play', () => post({ event: 'mediaKey', action: 'play' }));
+      bind('pause', () => post({ event: 'mediaKey', action: 'pause' }));
+      bind('previoustrack', () => post({ event: 'mediaKey', action: 'prev' }));
+      bind('nexttrack', () => post({ event: 'mediaKey', action: 'next' }));
+      bind('stop', () => post({ event: 'mediaKey', action: 'pause' }));
+      bind('seekto', (details) => {
+        if (typeof details?.seekTime === 'number' && Number.isFinite(details.seekTime)) {
+          post({ event: 'mediaKey', action: 'seek', time: details.seekTime });
+        }
+      });
+    } catch {}
+  };
+
+  const syncMediaSessionMetadata = (meta, stateStr) => {
+    try {
+      if (!navigator.mediaSession) return;
+      if (!meta || stateStr === 'none') {
+        currentMediaMeta = null;
+        navigator.mediaSession.playbackState = 'none';
+        if (typeof MediaMetadata !== 'undefined') {
+          navigator.mediaSession.metadata = null;
+        }
+        return;
+      }
+      currentMediaMeta = meta;
+      if (typeof MediaMetadata !== 'undefined') {
+        const art = [];
+        const small = meta.artworkUrl || '';
+        const large = meta.artworkLargeUrl || '';
+        if (small) art.push({ src: small, sizes: '100x100', type: 'image/jpeg' });
+        if (large && large !== small) art.push({ src: large, sizes: '600x600', type: 'image/jpeg' });
+        else if (small && art.length === 1) {
+          const bigFromSmall = small.replace(/\/100x100(bb)?\./i, '/600x600$1.');
+          if (bigFromSmall !== small) art.push({ src: bigFromSmall, sizes: '600x600', type: 'image/jpeg' });
+        }
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title: meta.title || '',
+          artist: meta.artist || '',
+          album: meta.album || '',
+          artwork: art
+        });
+      }
+      if (stateStr === 'playing' || stateStr === 'paused') {
+        navigator.mediaSession.playbackState = stateStr;
+      }
+      installMediaSessionHandlers();
+    } catch {}
+  };
+
+  const syncMediaSessionPosition = (curSec, durSec) => {
+    try {
+      if (!navigator.mediaSession || typeof navigator.mediaSession.setPositionState !== 'function') return;
+      const now = Date.now();
+      if (now - lastMediaPosSent < 950) return;
+      const dur = Number(durSec || 0);
+      const cur = Number(curSec || 0);
+      if (!Number.isFinite(dur) || dur <= 0 || !Number.isFinite(cur)) return;
+      lastMediaPosSent = now;
+      navigator.mediaSession.setPositionState({
+        duration: dur,
+        playbackRate: 1,
+        position: Math.max(0, Math.min(dur, cur))
+      });
+    } catch {}
+  };
 
   const toDurationSec = (...candidates) => {
     for (const raw of candidates) {
@@ -114,7 +189,8 @@ public static class BridgeScript
       nowPlayingTitle: item ? (item.title || item.attributes?.name || '') : null,
       nowPlayingDurationSec: toDurationSec(music?.currentPlaybackDuration, (item?.attributes?.durationInMillis || 0) / 1000, item?.playbackDuration),
       currentPlaybackTime: Number(music?.currentPlaybackTime ?? 0),
-      lastPlayError
+      lastPlayError,
+      lastLyricsDebug
     };
   };
 
@@ -270,14 +346,38 @@ public static class BridgeScript
     const artworkLargeUrl = rawArtworkUrl
       ? rawArtworkUrl.replace('{w}', '600').replace('{h}', '600')
       : '';
+    const relArtistId = item?.relationships?.artists?.data?.[0]?.id;
+    const relAlbumId = item?.relationships?.albums?.data?.[0]?.id;
     return {
       id: String(item?.id || ''),
       name: attr.name || '',
       artistName: attr.artistName || '',
       albumName: attr.albumName || '',
+      artistId: relArtistId ? String(relArtistId) : '',
+      albumId: relAlbumId ? String(relAlbumId) : '',
       durationSec: Math.round(toDurationSec((attr.durationInMillis || 0) / 1000, attr.durationInMillis)),
       trackNumber: Number(attr.trackNumber || 0),
       discNumber: Number(attr.discNumber || 1),
+      artworkUrl,
+      artworkLargeUrl
+    };
+  };
+
+  const formatPlaylistResult = (item) => {
+    const attr = item?.attributes || {};
+    const rawArtworkUrl = attr.artwork?.url || '';
+    const artworkUrl = rawArtworkUrl
+      ? rawArtworkUrl.replace('{w}', '120').replace('{h}', '120')
+      : '';
+    const artworkLargeUrl = rawArtworkUrl
+      ? rawArtworkUrl.replace('{w}', '600').replace('{h}', '600')
+      : '';
+    const desc = attr.description?.short || attr.description?.standard || '';
+    return {
+      id: String(item?.id || ''),
+      name: attr.name || '',
+      curatorName: attr.curatorName || '',
+      description: String(desc || '').replace(/<[^>]+>/g, '').trim(),
       artworkUrl,
       artworkLargeUrl
     };
@@ -354,6 +454,7 @@ public static class BridgeScript
       const ps = Array.from(doc.getElementsByTagName('p'));
       const cjkRe = /[\p{Unified_Ideograph}\u3040-\u309F\u30A0-\u30FF]/u;
       const lines = [];
+      const untimedLines = [];
       for (const p of ps) {
         const beginAttr = p.getAttribute('begin');
         const endAttr = p.getAttribute('end');
@@ -422,18 +523,24 @@ public static class BridgeScript
         };
 
         walk(p);
+        const originalLyric = origParts.join('').replace(/\s+/g, ' ').trim();
+        if (!originalLyric) continue;
+        const translatedLyric = transParts.join(' ').trim();
+        const romanLyric = romanParts.join(' ').trim();
         const time = beginAttr ? parseTtmlTime(beginAttr) : (dynamicLyric.length > 0 ? dynamicLyric[0].time : -1);
-        if (time < 0) continue;
+        if (time < 0) {
+          const uEntry = { originalLyric };
+          if (translatedLyric) uEntry.translatedLyric = translatedLyric;
+          if (romanLyric) uEntry.romanLyric = romanLyric;
+          untimedLines.push(uEntry);
+          continue;
+        }
         const fallbackEnd = dynamicLyric.length > 0
           ? (dynamicLyric[dynamicLyric.length - 1].time + dynamicLyric[dynamicLyric.length - 1].duration)
           : time;
         const end = endAttr ? parseTtmlTime(endAttr) : fallbackEnd;
         const duration = Math.max(0, end - time);
-        const originalLyric = origParts.join('').replace(/\s+/g, ' ').trim();
-        if (!originalLyric) continue;
         const entry = { time, duration, originalLyric };
-        const translatedLyric = transParts.join(' ').trim();
-        const romanLyric = romanParts.join(' ').trim();
         if (translatedLyric) entry.translatedLyric = translatedLyric;
         if (romanLyric) entry.romanLyric = romanLyric;
         if (dynamicLyric.length > 0) {
@@ -464,8 +571,21 @@ public static class BridgeScript
         }
         lines.push(entry);
       }
-      lines.sort((a, b) => a.time - b.time);
-      return lines;
+      if (lines.length > 0) {
+        lines.sort((a, b) => a.time - b.time);
+        return lines;
+      }
+      if (untimedLines.length > 0) {
+        const unsynced = [{ time: 0, duration: 0, originalLyric: '歌词不支持滚动', unsynced: true }];
+        for (const u of untimedLines) {
+          const entry = { time: 999999999, duration: 0, originalLyric: u.originalLyric, unsynced: true };
+          if (u.translatedLyric) entry.translatedLyric = u.translatedLyric;
+          if (u.romanLyric) entry.romanLyric = u.romanLyric;
+          unsynced.push(entry);
+        }
+        return unsynced;
+      }
+      return [];
     } catch {
       return [];
     }
@@ -473,20 +593,42 @@ public static class BridgeScript
 
   const fetchAndSendDirectLyrics = async (songId, trackId) => {
     if (!music || !music.isAuthorized || !trackId) {
+      lastLyricsDebug = { trackId, songId, tried: [], count: 0, source: '', reason: 'not_authorized' };
       post({ event: 'directLyrics', songId, trackId, source: '', lines: [] });
       return;
     }
     const sf = getStorefront(music);
     let lines = [];
+    let unsyncedFallback = [];
+    const tried = [];
     for (const endpoint of ['syllable-lyrics', 'lyrics']) {
       try {
         const resp = await music.api.music('/v1/catalog/' + sf + '/songs/' + trackId + '/' + endpoint);
         const item = resp?.data?.data?.[0] || resp?.data?.[0] || null;
         const ttml = item?.attributes?.ttml || '';
-        lines = parseTtmlLyrics(ttml);
-        if (lines.length > 0) break;
-      } catch {}
+        const parsed = parseTtmlLyrics(ttml);
+        tried.push({ endpoint, ttmlLen: ttml.length, count: parsed.length, unsynced: !!parsed[0]?.unsynced });
+        if (parsed.length > 0 && !parsed[0]?.unsynced) {
+          lines = parsed;
+          break;
+        }
+        if (parsed.length > 0 && parsed[0]?.unsynced && unsyncedFallback.length === 0) {
+          unsyncedFallback = parsed;
+        }
+      } catch (e) {
+        tried.push({ endpoint, error: String(e?.message || e) });
+      }
     }
+    if (lines.length === 0 && unsyncedFallback.length > 0) {
+      lines = unsyncedFallback;
+    }
+    lastLyricsDebug = {
+      trackId,
+      songId,
+      tried,
+      count: lines.length,
+      source: lines.length > 0 ? 'Apple Music' : ''
+    };
     if (activeSongId && songId && activeSongId !== songId) return;
     post({
       event: 'directLyrics',
@@ -521,6 +663,9 @@ public static class BridgeScript
       }
       if (isLoadingSong || !activeSongId) return;
       if (mapped === 'paused' && !userPaused) return;
+      if (currentMediaMeta && (mapped === 'playing' || mapped === 'paused')) {
+        syncMediaSessionMetadata(currentMediaMeta, mapped);
+      }
       post({
         event: 'state',
         state: mapped,
@@ -541,6 +686,9 @@ public static class BridgeScript
       lastProgressSent = now;
       const currentTime = Number(ev?.currentPlaybackTime ?? m.currentPlaybackTime ?? 0);
       const duration = toDurationSec(ev?.currentPlaybackDuration, m.currentPlaybackDuration);
+      if (Number.isFinite(currentTime) && Number.isFinite(duration) && duration > 0) {
+        syncMediaSessionPosition(currentTime, duration);
+      }
       post({
         event: 'progress',
         currentTime: Number.isFinite(currentTime) ? currentTime : 0,
@@ -552,13 +700,24 @@ public static class BridgeScript
     m.addEventListener('mediaItemDidChange', () => {
       const item = m.nowPlayingItem;
       if (item && activeSongId) {
+        const expectedTrackId = String(activeSongId).startsWith('am:') ? String(activeSongId).slice(3) : '';
+        if (expectedTrackId && String(item.id || '') !== expectedTrackId) return;
         const dur = toDurationSec(m.currentPlaybackDuration, (item.attributes?.durationInMillis || 0) / 1000, item.playbackDuration);
+        const itemArt = item.attributes?.artwork?.url || '';
+        const meta = {
+          title: currentMediaMeta?.title || item.attributes?.name || item.title || '',
+          artist: currentMediaMeta?.artist || item.attributes?.artistName || item.artistName || '',
+          album: currentMediaMeta?.album || item.attributes?.albumName || item.albumName || '',
+          artworkUrl: currentMediaMeta?.artworkUrl || (itemArt ? itemArt.replace('{w}', '100').replace('{h}', '100') : ''),
+          artworkLargeUrl: currentMediaMeta?.artworkLargeUrl || (itemArt ? itemArt.replace('{w}', '600').replace('{h}', '600') : '')
+        };
+        syncMediaSessionMetadata(meta, Number(m.playbackState) === 2 ? 'playing' : 'paused');
         post({
           event: 'mediaChanged',
           songId: activeSongId,
           trackId: String(item.id || ''),
-          trackName: item.title || item.attributes?.name || '',
-          artistName: item.artistName || item.attributes?.artistName || '',
+          trackName: item.attributes?.name || item.title || '',
+          artistName: item.attributes?.artistName || item.artistName || '',
           duration: dur
         });
       }
@@ -763,15 +922,30 @@ public static class BridgeScript
           await music.play();
           if (await abortIfStale(reqSeq)) return;
           schedulePlayWatchdog(trackId);
-          const item = music.nowPlayingItem;
-          const dur = toDurationSec(music.currentPlaybackDuration, (item?.attributes?.durationInMillis || 0) / 1000, item?.playbackDuration, cmd.durationSec);
+          const rawItem = music.nowPlayingItem;
+          const item = (rawItem && String(rawItem.id || '') === trackId) ? rawItem : null;
+          const itemArt = item?.attributes?.artwork?.url || '';
+          const dur = item
+            ? toDurationSec(music.currentPlaybackDuration, (item?.attributes?.durationInMillis || 0) / 1000, item?.playbackDuration, cmd.durationSec)
+            : toDurationSec(cmd.durationSec);
+          const loadedTitle = item?.attributes?.name || item?.title || cmd.name || '';
+          const loadedArtist = item?.attributes?.artistName || item?.artistName || (cmd.artists || []).join(', ');
+          const loadedAlbum = item?.attributes?.albumName || item?.albumName || cmd.album || '';
+          syncMediaSessionMetadata({
+            title: loadedTitle,
+            artist: loadedArtist,
+            album: loadedAlbum,
+            artworkUrl: cmd.artworkUrl || (itemArt ? itemArt.replace('{w}', '100').replace('{h}', '100') : ''),
+            artworkLargeUrl: cmd.artworkLargeUrl || (itemArt ? itemArt.replace('{w}', '600').replace('{h}', '600') : '')
+          }, 'playing');
           post({
             event: 'loaded',
             songId,
             trackId,
-            trackName: item?.title || item?.attributes?.name || cmd.name || '',
-            artistName: item?.artistName || item?.attributes?.artistName || (cmd.artists || []).join(', '),
-            duration: dur
+            trackName: loadedTitle,
+            artistName: loadedArtist,
+            duration: dur,
+            resumeTime: Number(cmd.resumeTime || 0)
           });
           fetchAndSendDirectLyrics(songId, trackId);
           return;
@@ -821,13 +995,25 @@ public static class BridgeScript
       schedulePlayWatchdog(String(chosen.id));
 
       const attr = chosen.attributes || {};
+      const chosenArt = attr.artwork?.url || '';
+      const chosenTitle = attr.name || cmd.name || '';
+      const chosenArtist = attr.artistName || artistsStr;
+      const chosenDur = toDurationSec((attr.durationInMillis || 0) / 1000, cmd.durationSec);
+      syncMediaSessionMetadata({
+        title: chosenTitle,
+        artist: chosenArtist,
+        album: attr.albumName || cmd.album || '',
+        artworkUrl: chosenArt ? chosenArt.replace('{w}', '100').replace('{h}', '100') : (cmd.artworkUrl || ''),
+        artworkLargeUrl: chosenArt ? chosenArt.replace('{w}', '600').replace('{h}', '600') : (cmd.artworkLargeUrl || '')
+      }, 'playing');
       post({
         event: 'loaded',
         songId,
         trackId: String(chosen.id),
-        trackName: attr.name || cmd.name || '',
-        artistName: attr.artistName || artistsStr,
-        duration: toDurationSec(music.currentPlaybackDuration, (attr.durationInMillis || 0) / 1000, cmd.durationSec)
+        trackName: chosenTitle,
+        artistName: chosenArtist,
+        duration: chosenDur,
+        resumeTime: Number(cmd.resumeTime || 0)
       });
       fetchAndSendDirectLyrics(songId, String(chosen.id));
     } catch (err) {
@@ -849,11 +1035,11 @@ public static class BridgeScript
     const term = String(cmd.term || '').trim();
     const reqId = cmd.reqId || null;
     if (!music) {
-      post({ event: 'catalogSearchResult', reqId, term, results: [], songs: [], artists: [], albums: [], error: 'MusicKit not ready' });
+      post({ event: 'catalogSearchResult', reqId, term, results: [], songs: [], artists: [], albums: [], playlists: [], error: 'MusicKit not ready' });
       return;
     }
     if (!term) {
-      post({ event: 'catalogSearchResult', reqId, term, storefront: getStorefront(music), results: [], songs: [], artists: [], albums: [] });
+      post({ event: 'catalogSearchResult', reqId, term, storefront: getStorefront(music), results: [], songs: [], artists: [], albums: [], playlists: [] });
       return;
     }
     try {
@@ -863,13 +1049,14 @@ public static class BridgeScript
       const sf = getStorefront(music);
       const resp = await music.api.music(`/v1/catalog/${sf}/search`, {
         term,
-        types: 'songs,artists,albums',
+        types: 'songs,artists,albums,playlists',
         limit: cmd.limit || 12
       });
       const resRoot = resp?.data?.results || resp?.results || {};
       const songs = (resRoot.songs?.data || []).map(formatResult);
       const artists = (resRoot.artists?.data || []).map(formatArtistResult);
       const albums = (resRoot.albums?.data || []).map(formatAlbumResult);
+      const playlists = (resRoot.playlists?.data || []).map(formatPlaylistResult);
       post({
         event: 'catalogSearchResult',
         reqId,
@@ -878,7 +1065,8 @@ public static class BridgeScript
         results: songs,
         songs,
         artists,
-        albums
+        albums,
+        playlists
       });
     } catch (err) {
       post({
@@ -890,7 +1078,87 @@ public static class BridgeScript
         songs: [],
         artists: [],
         albums: [],
+        playlists: [],
         error: String(err?.message || err || 'Search failed')
+      });
+    }
+  };
+
+  const handleGetPlaylistDetail = async (cmd) => {
+    const playlistId = String(cmd.playlistId || '').trim();
+    const reqId = cmd.reqId || null;
+    if (!music || !playlistId) {
+      post({
+        event: 'playlistDetailResult',
+        reqId,
+        playlistId,
+        playlist: null,
+        tracks: [],
+        error: !music ? 'MusicKit not ready' : 'Missing playlistId'
+      });
+      return;
+    }
+    try {
+      if (!accountStorefront && music.isAuthorized) {
+        await refreshAccountStorefront(music);
+      }
+      const sf = getStorefront(music);
+      let resp = null;
+      try {
+        resp = await music.api.music('/v1/catalog/' + sf + '/playlists/' + encodeURIComponent(playlistId), {
+          include: 'tracks'
+        });
+      } catch {
+        resp = await music.api.music('/v1/catalog/' + sf + '/playlists/' + encodeURIComponent(playlistId));
+      }
+      const plItem = resp?.data?.data?.[0] || resp?.data?.[0] || null;
+      if (!plItem) {
+        post({ event: 'playlistDetailResult', reqId, playlistId, playlist: null, tracks: [], error: 'Playlist not found' });
+        return;
+      }
+      const playlist = formatPlaylistResult(plItem);
+      let rawTracks = plItem?.relationships?.tracks?.data || [];
+      let nextUrl = plItem?.relationships?.tracks?.next || '';
+      if ((!Array.isArray(rawTracks) || rawTracks.length === 0) && !nextUrl) {
+        try {
+          const tResp = await music.api.music('/v1/catalog/' + sf + '/playlists/' + encodeURIComponent(playlistId) + '/tracks', { limit: 100 });
+          rawTracks = tResp?.data?.data || tResp?.data || [];
+          nextUrl = tResp?.data?.next || tResp?.next || '';
+        } catch {}
+      }
+      let guard = 0;
+      while (nextUrl && guard < 4) {
+        guard++;
+        try {
+          const page = await music.api.music(nextUrl);
+          const more = page?.data?.data || page?.data || [];
+          if (Array.isArray(more) && more.length > 0) {
+            rawTracks = rawTracks.concat(more);
+          }
+          nextUrl = page?.data?.next || page?.next || '';
+        } catch {
+          break;
+        }
+      }
+      const tracks = (Array.isArray(rawTracks) ? rawTracks : [])
+        .filter((it) => it && it.id && (!it.type || it.type === 'songs'))
+        .map((it) => {
+          const t = formatResult(it);
+          return {
+            ...t,
+            artworkUrl: t.artworkUrl || playlist.artworkUrl,
+            artworkLargeUrl: t.artworkLargeUrl || playlist.artworkLargeUrl
+          };
+        });
+      post({ event: 'playlistDetailResult', reqId, playlistId, playlist, tracks });
+    } catch (err) {
+      post({
+        event: 'playlistDetailResult',
+        reqId,
+        playlistId,
+        playlist: null,
+        tracks: [],
+        error: String(err?.message || err || 'Failed to load playlist')
       });
     }
   };
@@ -950,6 +1218,8 @@ public static class BridgeScript
           const t = formatResult(it);
           return {
             ...t,
+            albumId: album.id,
+            artistId: t.artistId || album.artistId || '',
             albumName: t.albumName || album.name,
             artworkUrl: t.artworkUrl || album.artworkUrl,
             artworkLargeUrl: t.artworkLargeUrl || album.artworkLargeUrl
@@ -1036,7 +1306,10 @@ public static class BridgeScript
         artist: artistItem
           ? formatArtistResult(artistItem)
           : { id: artistId, name: cmd.artistName || '', genres: [], artworkUrl: '' },
-        topSongs: (Array.isArray(topSongsRaw) ? topSongsRaw : []).map(formatResult),
+        topSongs: (Array.isArray(topSongsRaw) ? topSongsRaw : []).map((it) => {
+          const t = formatResult(it);
+          return { ...t, artistId: t.artistId || artistId };
+        }),
         albums
       });
     } catch (err) {
@@ -1124,7 +1397,8 @@ public static class BridgeScript
       await music.play();
       if (await abortIfStale(reqSeq)) return;
       schedulePlayWatchdog(trackId);
-      const item = music.nowPlayingItem;
+      const rawItem = music.nowPlayingItem;
+      const item = (rawItem && String(rawItem.id || '') === trackId) ? rawItem : null;
       const itemArt = item?.attributes?.artwork?.url || '';
       const smallRaw = cmd.artworkUrl || itemArt || '';
       const largeRaw = cmd.artworkLargeUrl || itemArt || cmd.artworkUrl || '';
@@ -1134,17 +1408,34 @@ public static class BridgeScript
       const artworkLargeUrl = largeRaw
         ? largeRaw.replace('{w}', '600').replace('{h}', '600').replace(/\/100x100(bb)?\./i, '/600x600$1.')
         : '';
-      const dur = toDurationSec(music.currentPlaybackDuration, (item?.attributes?.durationInMillis || 0) / 1000, item?.playbackDuration, cmd.durationSec);
+      const dur = item
+        ? toDurationSec(music.currentPlaybackDuration, (item?.attributes?.durationInMillis || 0) / 1000, item?.playbackDuration, cmd.durationSec)
+        : toDurationSec(cmd.durationSec);
+      const loadedTitle = cmd.name || item?.attributes?.name || item?.title || '';
+      const loadedArtist = cmd.artistName || item?.attributes?.artistName || item?.artistName || '';
+      const loadedAlbum = cmd.albumName || item?.attributes?.albumName || item?.albumName || '';
+      const relArtistId = item?.relationships?.artists?.data?.[0]?.id;
+      const relAlbumId = item?.relationships?.albums?.data?.[0]?.id;
+      syncMediaSessionMetadata({
+        title: loadedTitle,
+        artist: loadedArtist,
+        album: loadedAlbum,
+        artworkUrl,
+        artworkLargeUrl
+      }, 'playing');
       post({
         event: 'directLoaded',
         songId: targetSongId,
         trackId,
-        trackName: item?.title || item?.attributes?.name || cmd.name || '',
-        artistName: item?.artistName || item?.attributes?.artistName || cmd.artistName || '',
-        albumName: item?.albumName || item?.attributes?.albumName || cmd.albumName || '',
+        trackName: loadedTitle,
+        artistName: loadedArtist,
+        albumName: loadedAlbum,
+        artistId: cmd.artistId || (relArtistId ? String(relArtistId) : ''),
+        albumId: cmd.albumId || (relAlbumId ? String(relAlbumId) : ''),
         duration: dur,
         artworkUrl,
-        artworkLargeUrl
+        artworkLargeUrl,
+        resumeTime: Number(cmd.resumeTime || 0)
       });
       fetchAndSendDirectLyrics(targetSongId, trackId);
     } catch (err) {
@@ -1180,6 +1471,27 @@ public static class BridgeScript
     try {
       if (cmd.forceSearch && songId) {
         prefetchCache.delete(songId);
+      }
+
+      if (cmd.candidatesOnly) {
+        let result = null;
+        if (!cmd.forceSearch && songId && prefetchCache.has(songId)) {
+          result = await prefetchCache.get(songId);
+        }
+        if (!result) {
+          const p = searchAndScoreSong(cmd).catch(() => null);
+          if (songId) cachePrefetchPromise(songId, p);
+          result = await p;
+        }
+        post({
+          event: 'matchSongResult',
+          reqId,
+          songId,
+          candidatesOnly: true,
+          chosen: result?.chosen ? formatResult(result.chosen) : null,
+          results: result?.formattedResults || []
+        });
+        return;
       }
 
       if (cmd.manualTrackId) {
@@ -1323,6 +1635,9 @@ public static class BridgeScript
         case 'getArtistDetail':
           await handleGetArtistDetail(cmd);
           break;
+        case 'getPlaylistDetail':
+          await handleGetPlaylistDetail(cmd);
+          break;
         case 'playDirect':
           await handlePlayDirect(cmd);
           break;
@@ -1374,7 +1689,10 @@ public static class BridgeScript
             lastHeartbeatPlaying = false;
             activeSongId = null;
             endedSentForSong = null;
+            syncMediaSessionMetadata(null, 'none');
             post({ event: 'stopped' });
+          } else if (currentMediaMeta) {
+            syncMediaSessionMetadata(currentMediaMeta, 'paused');
           }
           break;
         case 'stop':
@@ -1390,6 +1708,7 @@ public static class BridgeScript
           }
           hardStopMediaElements();
           lastHeartbeatPlaying = false;
+          syncMediaSessionMetadata(null, 'none');
           post({ event: 'stopped' });
           break;
         case 'seek':
@@ -1430,6 +1749,7 @@ public static class BridgeScript
           music = inst;
           clearInterval(pollTimer);
           attachListeners(music);
+          installMediaSessionHandlers();
           sendStatus();
           if (music.isAuthorized) {
             refreshAccountStorefront(music);
