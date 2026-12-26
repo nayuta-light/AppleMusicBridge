@@ -85,6 +85,21 @@ jobs:
           $tag = $env:GITHUB_REF_NAME
           $pkg = "AppleMusicBridge.plugin"
           if (Test-Path $pkg) { Remove-Item $pkg -Force }
-          Compress-Archive -Path "release_dist/*" -DestinationPath "AppleMusicBridge.zip" -Force
-          Move-Item "AppleMusicBridge.zip" $pkg -Force
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $distFull = (Resolve-Path "release_dist").Path
+          $pkgFull = Join-Path (Get-Location).Path $pkg
+          $fs = [System.IO.File]::Open($pkgFull, [System.IO.FileMode]::Create)
+          $zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+          try {
+            Get-ChildItem -Path $distFull -Recurse -File | Sort-Object {
+              if ($_.DirectoryName -eq $distFull) { "0_" + $_.Name } else { "1_" + $_.FullName }
+            } | ForEach-Object {
+              $rel = $_.FullName.Substring($distFull.Length + 1).Replace('\', '/')
+              [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $_.FullName, $rel, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+            }
+          } finally {
+            $zip.Dispose()
+            $fs.Dispose()
+          }
           gh release create $tag $pkg --title "AppleMusicBridge $tag" --generate-notes

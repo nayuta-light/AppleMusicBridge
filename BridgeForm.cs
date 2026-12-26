@@ -182,13 +182,54 @@ public sealed class BridgeForm : Form
         }
         if (AppContext.BaseDirectory.Contains("plugins_runtime", StringComparison.OrdinalIgnoreCase))
         {
-            return Path.Combine(
+            var appDataFolder = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "AppleMusicBridge",
                 "webview-data"
             );
+            if (HasExistingSessionData(appDataFolder))
+            {
+                return appDataFolder;
+            }
+
+            // Fallback to standalone BetterNCM directory (e.g. C:\betterncm\AppleMusicBridge\webview-data)
+            try
+            {
+                var dir = new DirectoryInfo(AppContext.BaseDirectory);
+                while (dir != null)
+                {
+                    if (dir.Name.Equals("plugins_runtime", StringComparison.OrdinalIgnoreCase) && dir.Parent != null)
+                    {
+                        var siblingLegacy = Path.Combine(dir.Parent.FullName, "AppleMusicBridge", "webview-data");
+                        if (HasExistingSessionData(siblingLegacy))
+                        {
+                            return siblingLegacy;
+                        }
+                        break;
+                    }
+                    dir = dir.Parent;
+                }
+            }
+            catch
+            {
+            }
+
+            const string defaultLegacy = @"C:\betterncm\AppleMusicBridge\webview-data";
+            if (HasExistingSessionData(defaultLegacy))
+            {
+                return defaultLegacy;
+            }
+
+            return appDataFolder;
         }
         return localFolder;
+    }
+
+    private static bool HasExistingSessionData(string folder)
+    {
+        if (string.IsNullOrWhiteSpace(folder) || !Directory.Exists(folder)) return false;
+        return File.Exists(Path.Combine(folder, "storefront.txt")) ||
+               Directory.Exists(Path.Combine(folder, "EBWebView"));
     }
 
     private static bool IsValidStorefront(string? sf) =>
@@ -537,7 +578,7 @@ public sealed class BridgeForm : Form
             client.Outbox.Writer.TryWrite(Encoding.UTF8.GetBytes(initialStatus));
 
             var buffer = new byte[16 * 1024];
-            var ms = new MemoryStream();
+            using var ms = new MemoryStream();
             while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
             {
                 var result = await ws.ReceiveAsync(new ArraySegment<byte>(buffer), ct);

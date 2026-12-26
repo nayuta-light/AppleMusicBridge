@@ -3,7 +3,7 @@
   "manifest_version": 1,
   "name": "AppleMusicBridge",
   "slug": "AppleMusicBridge",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "author": "nayuta-light",
   "author_link": "https://github.com/nayuta-light",
   "description": "将 Apple Music（支持任意外区/国区订阅）无缝桥接进网易云音乐：灰歌自动播放、搜索页直搜（单曲/歌手/专辑/歌单）、下一首插队队列、底栏快捷换源、我喜欢的音乐时间轴混排、双语/罗马音歌词与系统媒体卡片同步",

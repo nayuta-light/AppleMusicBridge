@@ -629,7 +629,7 @@ public static class BridgeScript
       count: lines.length,
       source: lines.length > 0 ? 'Apple Music' : ''
     };
-    if (activeSongId && songId && activeSongId !== songId) return;
+    if (!activeSongId || (songId && activeSongId !== songId)) return;
     post({
       event: 'directLyrics',
       songId,
@@ -887,7 +887,7 @@ public static class BridgeScript
         if (reqSeq !== playReqSeq || userPaused || !music || !retryTrackId) return;
         const st = Number(music.playbackState);
         const ct = Number(music.currentPlaybackTime || 0);
-        if (st !== 2 && ct < 0.2) {
+        if ((st === 0 || st === 3 || st === 4) && ct < 0.2) {
           isLoadingSong = true;
           try {
             await music.setQueue({ song: String(retryTrackId), startPlaying: false });
@@ -900,6 +900,9 @@ public static class BridgeScript
           } finally {
             if (reqSeq === playReqSeq) {
               isLoadingSong = false;
+              if (pendingSeekTime !== null) {
+                drainSeekQueue();
+              }
             }
           }
         }
@@ -1365,7 +1368,7 @@ public static class BridgeScript
         if (reqSeq !== playReqSeq || userPaused || !music || !retryTrackId) return;
         const st = Number(music.playbackState);
         const ct = Number(music.currentPlaybackTime || 0);
-        if (st !== 2 && ct < 0.2) {
+        if ((st === 0 || st === 3 || st === 4) && ct < 0.2) {
           isLoadingSong = true;
           try {
             await music.setQueue({ song: String(retryTrackId), startPlaying: false });
@@ -1378,6 +1381,9 @@ public static class BridgeScript
           } finally {
             if (reqSeq === playReqSeq) {
               isLoadingSong = false;
+              if (pendingSeekTime !== null) {
+                drainSeekQueue();
+              }
             }
           }
         }
@@ -1650,7 +1656,7 @@ public static class BridgeScript
           endedSentForSong = null;
           if (music) {
             const stPlay = Number(music.playbackState);
-            const needsRequeue = cmd.trackId && (!activeSongId || !music.nowPlayingItem || stPlay === 0 || stPlay === 4 || stPlay === 5 || stPlay === 10);
+            const needsRequeue = cmd.trackId && (!activeSongId || !music.nowPlayingItem || String(music.nowPlayingItem.id || '') !== String(cmd.trackId) || stPlay === 0 || stPlay === 4 || stPlay === 5 || stPlay === 10);
             if (needsRequeue) {
               if (cmd.isGreySong && cmd.songId) {
                 await handlePlaySong({ ...cmd, manualTrackId: String(cmd.trackId) });

@@ -1,7 +1,7 @@
 (() => {
     const BRIDGE_HTTP = "http://127.0.0.1:19688";
     const BRIDGE_WS = "ws://127.0.0.1:19688/ws";
-    const PLUGIN_VERSION = "1.0.4";
+    const PLUGIN_VERSION = "1.0.5";
     const DEFAULT_BRIDGE_EXE = "C:\\betterncm\\AppleMusicBridge\\AppleMusicBridge.exe";
     const REPO_URL = "https://github.com/nayuta-light/AppleMusicBridge";
     const ISSUES_URL = `${REPO_URL}/issues`;
@@ -1691,19 +1691,36 @@
                 const span = document.createElement("span");
                 span.className = "artist";
                 mirror.appendChild(span);
+            } else if (role === "title") {
+                const span = document.createElement("span");
+                span.className = "am-mirror-text";
+                mirror.appendChild(span);
             }
             origEl.after(mirror);
         }
-        const target = role === "artist" ? (mirror.querySelector(".artist") || mirror) : mirror;
+        let target = mirror;
+        if (role === "artist") {
+            target = mirror.querySelector(".artist") || mirror;
+        } else if (role === "title") {
+            target = mirror.querySelector(".am-mirror-text");
+            if (!target) {
+                target = document.createElement("span");
+                target.className = "am-mirror-text";
+                mirror.prepend(target);
+            }
+        }
         if (target.textContent !== text) {
             target.textContent = text;
         }
-        if (mirror.getAttribute("title") !== text) {
-            mirror.setAttribute("title", role === "artist" ? `${text}（点击查看 Apple Music 歌手）` : text);
+        const wantTitle = role === "artist" ? `${text}（点击查看 Apple Music 歌手）` : text;
+        if (mirror.getAttribute("title") !== wantTitle) {
+            mirror.setAttribute("title", wantTitle);
         }
     };
 
     const closeAmCandidatePopover = () => {
+        candidateLookupLoading = false;
+        candidateLookupReqId = 0;
         try {
             document.getElementById("am-candidate-popover")?.remove();
         } catch {}
@@ -3307,7 +3324,8 @@
                     type: "direct",
                     playlist: Array.isArray(directPlaylist) ? [...directPlaylist] : [],
                     playContext: directPlayContext,
-                    anchorTrack: directTrack ? { ...directTrack } : null
+                    anchorTrack: directTrack ? { ...directTrack } : null,
+                    standaloneGreyContext: standaloneGreyContext ? { ...standaloneGreyContext } : null
                 };
             }
         }
@@ -3326,6 +3344,7 @@
                 directPlaylist = prevCtx.playlist;
                 directPlayContext = prevCtx.playContext || "list";
                 directTrack = prevCtx.anchorTrack || prevCtx.playlist[0];
+                standaloneGreyContext = prevCtx.standaloneGreyContext || null;
                 handleDirectPrevNext(delta);
             } finally {
                 inResumeFromUpNext = false;
@@ -3548,6 +3567,9 @@
         }
         if (directPlayContext !== "grey-direct") {
             standaloneGreyContext = null;
+        }
+        if (directPlayContext !== "upnext") {
+            savedPreUpNextContext = null;
         }
         ncmSongsSinceLastAm = 0;
         amActive = false;
@@ -4098,7 +4120,9 @@
 
             case "directLyrics":
                 if (amActive && !directAmActive && msg.songId && String(msg.songId) === String(activeNcmSongId)) {
-                    if (Array.isArray(msg.lines) && msg.lines.length > 0) {
+                    const hasAmLines = Array.isArray(msg.lines) && msg.lines.length > 0;
+                    const amIsUnsynced = hasAmLines && !!msg.lines[0]?.unsynced;
+                    if (hasAmLines) {
                         const src = msg.source || "Apple Music";
                         amGreyLyricsState = {
                             songId: String(activeNcmSongId),
@@ -4110,7 +4134,7 @@
                         } else {
                             tickDesktopLyricLine(true);
                         }
-                        if (!msg.lines[0]?.unsynced) {
+                        if (!amIsUnsynced) {
                             enrichAmLyrics(
                                 activeNcmSongId,
                                 activeSongMeta?.name || currentTrackInfo?.trackName || "",
@@ -4121,7 +4145,8 @@
                                 false
                             );
                         }
-                    } else if (!doesRnpLyricsMatchSong(activeNcmSongId) || !window.currentLyrics?.lyrics || window.currentLyrics.lyrics.length <= 2) {
+                    }
+                    if ((!hasAmLines || amIsUnsynced) && (amIsUnsynced || !doesRnpLyricsMatchSong(activeNcmSongId) || !window.currentLyrics?.lyrics || window.currentLyrics.lyrics.length <= 2)) {
                         const targetGreyId = String(activeNcmSongId);
                         const qTitle = activeSongMeta?.name || currentTrackInfo?.trackName || "";
                         const qArtist = (activeSongMeta?.artists || [])[0] || currentTrackInfo?.artistName || "";
@@ -4148,7 +4173,7 @@
                                 } else if (typeof enrich.ncmLrc === "string" && enrich.ncmLrc.trim()) {
                                     fallbackLines = parseLrcLyrics(enrich.ncmLrc, qDur);
                                     fallbackSrc = "NetEase";
-                                } else if (typeof enrich.lrclibPlain === "string" && enrich.lrclibPlain.trim()) {
+                                } else if (!amIsUnsynced && typeof enrich.lrclibPlain === "string" && enrich.lrclibPlain.trim()) {
                                     fallbackLines = buildUnsyncedLines(enrich.lrclibPlain);
                                     fallbackSrc = "LRCLIB";
                                 }
@@ -4899,7 +4924,8 @@
         }
 
         if (name === "audioplayer.setVolume") {
-            const vol = Number(args?.[2] ?? 0.8);
+            const rawVol = Number(args?.[2]);
+            const vol = Number.isFinite(rawVol) ? Math.max(0, Math.min(1, rawVol)) : savedVolume;
             savedVolume = vol;
             sendCmd({ action: "volume", volume: getEffectiveAmVolume(vol) });
             if (amActive || directAmActive) {

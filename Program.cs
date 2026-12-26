@@ -20,7 +20,7 @@ internal static class Program
 {
     private const string MutexName = @"Local\AppleMusicNCMBridge_v1";
     private const string BaseUrl = "http://127.0.0.1:19688";
-    private const string BridgeVersion = "1.0.4";
+    private const string BridgeVersion = "1.0.5";
 
     private static readonly HttpClient SharedHttp = new(new SocketsHttpHandler
     {
@@ -124,11 +124,6 @@ internal static class Program
         try
         {
             var title = CleanTitleForSearch(rawTitle);
-            var artist = CleanPrimaryArtist(rawArtist);
-            var kw = string.IsNullOrEmpty(artist) ? title : $"{artist} {title}";
-            var lowerQueryTitle = title.ToLowerInvariant();
-            var wantsRemix = lowerQueryTitle.Contains("remix");
-            var wantsLive = lowerQueryTitle.Contains("live") || lowerQueryTitle.Contains("现场");
 
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
             async Task<List<KrcLineDto>> TryFetchKugouWithTitleAsync(string queryTitle)
