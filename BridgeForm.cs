@@ -285,6 +285,21 @@ public sealed class BridgeForm : Form
 
             await _webView.EnsureCoreWebView2Async(env);
             var core = _webView.CoreWebView2;
+            try
+            {
+                // One-time HTTP disk cache clear after migrating host origin from beta.music.apple.com to music.apple.com
+                // so stale cached amp-api responses with Access-Control-Allow-Origin: https://beta.music.apple.com do not cause CORS blocks.
+                // Strictly clears DiskCache only; cookies, LocalStorage, and login sessions remain intact.
+                var cacheMigratedFlag = Path.Combine(_userDataFolder, "cache-origin-music-v1.flag");
+                if (!File.Exists(cacheMigratedFlag))
+                {
+                    await core.Profile.ClearBrowsingDataAsync(CoreWebView2BrowsingDataKinds.DiskCache);
+                    File.WriteAllText(cacheMigratedFlag, DateTime.UtcNow.ToString("O"));
+                }
+            }
+            catch
+            {
+            }
             core.Settings.AreDefaultContextMenusEnabled = true;
             core.PermissionRequested += (_, ev) =>
             {

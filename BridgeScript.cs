@@ -90,18 +90,61 @@ public static class BridgeScript
             }
           }
         } catch {}
+        const method = String(
+          (init && init.method) ||
+          (typeof Request !== 'undefined' && fetchArg instanceof Request ? fetchArg.method : '') ||
+          'GET'
+        ).toUpperCase();
+        const canRetrySafeGet = isAppleApiUrl(targetUrl) && (method === 'GET' || method === 'HEAD');
+        const makeRetryFetch = (retryUrl, cacheMode) => {
+          const retryInit = Object.assign({}, init || {}, { cache: cacheMode });
+          if (typeof Request !== 'undefined' && fetchArg instanceof Request) {
+            return origFetch(new Request(retryUrl, fetchArg), retryInit);
+          }
+          return origFetch(retryUrl, retryInit);
+        };
+        const getFallbackApiUrl = (rawUrl) => {
+          try {
+            const parsed = new URL(rawUrl);
+            if (parsed.hostname.toLowerCase() === 'amp-api.music.apple.com') {
+              parsed.hostname = 'api.music.apple.com';
+              return parsed.href;
+            }
+          } catch {}
+          return '';
+        };
         const p = origFetch(fetchArg, init);
         if (isAppleApiUrl(targetUrl) && p && typeof p.then === 'function') {
+          const inspectRes = (res, usedUrl) => {
+            if (res && !res.ok && res.status >= 400) {
+              lastApiError = { url: usedUrl, status: res.status, ts: Date.now() };
+            }
+            return res;
+          };
           return p.then(
-            (res) => {
-              if (res && !res.ok && res.status >= 400) {
-                lastApiError = { url: targetUrl, status: res.status, ts: Date.now() };
-              }
-              return res;
-            },
+            (res) => inspectRes(res, targetUrl),
             (err) => {
-              lastApiError = { url: targetUrl, error: String(err?.message || err), ts: Date.now() };
-              throw err;
+              if (!canRetrySafeGet) {
+                lastApiError = { url: targetUrl, error: String(err?.message || err), ts: Date.now() };
+                throw err;
+              }
+              return makeRetryFetch(targetUrl, 'reload').then(
+                (res) => inspectRes(res, targetUrl),
+                (err2) => {
+                  const fallbackUrl = getFallbackApiUrl(targetUrl);
+                  if (!fallbackUrl) {
+                    lastApiError = { url: targetUrl, error: String(err2?.message || err2), ts: Date.now() };
+                    throw err2;
+                  }
+                  return makeRetryFetch(fallbackUrl, 'no-store').then(
+                    (res) => inspectRes(res, fallbackUrl),
+                    (err3) => {
+                      lastApiError = { url: fallbackUrl, error: String(err3?.message || err3), ts: Date.now() };
+                      throw err3;
+                    }
+                  );
+                }
+              );
             }
           );
         }

@@ -1,7 +1,7 @@
 (() => {
     const BRIDGE_HTTP = "http://127.0.0.1:19688";
     const BRIDGE_WS = "ws://127.0.0.1:19688/ws";
-    const PLUGIN_VERSION = "1.0.6";
+    const PLUGIN_VERSION = "1.0.7";
     const DEFAULT_BRIDGE_EXE = "C:\\betterncm\\AppleMusicBridge\\AppleMusicBridge.exe";
     const REPO_URL = "https://github.com/nayuta-light/AppleMusicBridge";
     const ISSUES_URL = `${REPO_URL}/issues`;
