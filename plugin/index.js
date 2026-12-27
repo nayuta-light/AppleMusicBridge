@@ -1,7 +1,7 @@
 (() => {
     const BRIDGE_HTTP = "http://127.0.0.1:19688";
     const BRIDGE_WS = "ws://127.0.0.1:19688/ws";
-    const PLUGIN_VERSION = "1.0.5";
+    const PLUGIN_VERSION = "1.0.6";
     const DEFAULT_BRIDGE_EXE = "C:\\betterncm\\AppleMusicBridge\\AppleMusicBridge.exe";
     const REPO_URL = "https://github.com/nayuta-light/AppleMusicBridge";
     const ISSUES_URL = `${REPO_URL}/issues`;
@@ -26,7 +26,7 @@
         } catch {}
     };
 
-    const resolveBridgeExePath = async () => {
+    const resolveBridgePaths = async () => {
         let dataDir = "C:\\betterncm";
         try {
             if (typeof betterncm !== "undefined" && betterncm?.app?.getDataPath) {
@@ -46,26 +46,43 @@
             }
         } catch {}
 
-        const candidates = [];
-        if (pluginDir) {
-            candidates.push({ check: `${pluginDir}\\bridge\\AppleMusicBridge.exe`, launch: `${pluginDir}\\bridge\\AppleMusicBridge.exe` });
-        }
-        candidates.push(
-            { check: "./plugins_runtime/AppleMusicBridge/bridge/AppleMusicBridge.exe", launch: `${dataDir}\\plugins_runtime\\AppleMusicBridge\\bridge\\AppleMusicBridge.exe` },
-            { check: `${dataDir}\\AppleMusicBridge\\AppleMusicBridge.exe`, launch: `${dataDir}\\AppleMusicBridge\\AppleMusicBridge.exe` },
-            { check: "./AppleMusicBridge/AppleMusicBridge.exe", launch: `${dataDir}\\AppleMusicBridge\\AppleMusicBridge.exe` },
-            { check: DEFAULT_BRIDGE_EXE, launch: DEFAULT_BRIDGE_EXE }
-        );
+        const targetDir = `${dataDir}\\AppleMusicBridge`;
+        const targetExe = `${targetDir}\\AppleMusicBridge.exe`;
+        let targetExists = false;
+        try {
+            if (typeof betterncm !== "undefined" && betterncm?.fs?.exists) {
+                targetExists = Boolean(
+                    await betterncm.fs.exists(targetExe) ||
+                    await betterncm.fs.exists("./AppleMusicBridge/AppleMusicBridge.exe")
+                );
+            }
+        } catch {}
 
-        for (const cand of candidates) {
+        const bundleCandidates = [];
+        if (pluginDir) {
+            bundleCandidates.push({
+                check: `${pluginDir}\\bridge\\AppleMusicBridge.exe`,
+                dir: `${pluginDir}\\bridge`
+            });
+        }
+        bundleCandidates.push({
+            check: "./plugins_runtime/AppleMusicBridge/bridge/AppleMusicBridge.exe",
+            dir: `${dataDir}\\plugins_runtime\\AppleMusicBridge\\bridge`
+        });
+
+        let bundleBridgeDir = "";
+        for (const cand of bundleCandidates) {
             try {
                 if (typeof betterncm !== "undefined" && betterncm?.fs?.exists) {
-                    const ok = await betterncm.fs.exists(cand.check);
-                    if (ok) return cand.launch;
+                    if (await betterncm.fs.exists(cand.check)) {
+                        bundleBridgeDir = cand.dir;
+                        break;
+                    }
                 }
             } catch {}
         }
-        return DEFAULT_BRIDGE_EXE;
+
+        return { targetDir, targetExe, targetExists, bundleBridgeDir };
     };
     const STORAGE_ENABLED = "amBridge.enabled";
     const STORAGE_MANUAL_MAP = "amBridge.manualMap";
@@ -76,6 +93,7 @@
     const STORAGE_MIX_ONLY_RANDOM = "amBridge.mixOnlyRandom";
     const STORAGE_MIX_COOLDOWN = "amBridge.mixCooldown";
     const STORAGE_VOLUME_SCALE = "amBridge.volumeScale";
+    const STORAGE_SYNCED_BRIDGE_VER = "amBridge.syncedBridgeVersion";
 
     let amShuffleBag = [];
     let lastMixedAmId = null;
@@ -3724,7 +3742,7 @@
         }
     };
 
-    const ensureBridgeRunning = async (showWindow = false) => {
+    const ensureBridgeRunning = async (showWindow = false, forceSync = false) => {
         const health = await checkHealth();
         if (health && health.ok) {
             if (showWindow) {
@@ -3737,9 +3755,22 @@
             launching = true;
             launchAttemptedAt = now;
             try {
-                const exePath = await resolveBridgeExePath();
+                const { targetDir, targetExe, targetExists, bundleBridgeDir } = await resolveBridgePaths();
                 const args = showWindow ? "--watch-ncm --show" : "--watch-ncm";
-                await betterncm.app.exec(`cmd /c start "" "${exePath}" ${args}`, false, false);
+                const syncedVer = localStorage.getItem(STORAGE_SYNCED_BRIDGE_VER) || "";
+                const needsSync = Boolean(bundleBridgeDir && (!targetExists || forceSync || syncedVer !== PLUGIN_VERSION));
+                if (needsSync) {
+                    // Always copy bundled bridge outside plugins_runtime so BetterNCM can cleanly recreate plugins_runtime on startup
+                    await betterncm.app.exec(
+                        `cmd /c robocopy "${bundleBridgeDir}" "${targetDir}" /E /R:2 /W:1 /XD webview-data >nul & start "" "${targetExe}" ${args}`,
+                        false,
+                        false
+                    );
+                    localStorage.setItem(STORAGE_SYNCED_BRIDGE_VER, PLUGIN_VERSION);
+                } else {
+                    const exePath = targetExists ? targetExe : DEFAULT_BRIDGE_EXE;
+                    await betterncm.app.exec(`cmd /c start "" "${exePath}" ${args}`, false, false);
+                }
             } catch (e) {
                 console.error("[AppleMusicBridge] Failed to launch exe:", e);
             } finally {
@@ -3788,7 +3819,7 @@
             await fetch(`${BRIDGE_HTTP}/exit`, { method: "POST" }).catch(() => {});
             setTimeout(async () => {
                 launchAttemptedAt = 0;
-                await ensureBridgeRunning(false);
+                await ensureBridgeRunning(false, true);
                 setTimeout(connectWs, 1200);
             }, 900);
             return;

@@ -25,6 +25,108 @@ public static class BridgeScript
   };
   let accountStorefront = null;
   let storefrontFetched = false;
+  let savedStorefrontHint = (() => {
+    try {
+      const injected = String(window.__amBridgeSavedStorefront || '').trim().toLowerCase();
+      if (/^[a-z]{2}$/.test(injected)) return injected;
+      const stored = String(localStorage.getItem('__amBridgeAccountStorefront') || '').trim().toLowerCase();
+      if (/^[a-z]{2}$/.test(stored)) return stored;
+    } catch {}
+    return '';
+  })();
+  const replaceCnPathWithStorefront = (sf) => {
+    try {
+      if (!sf || sf === 'cn' || !/^[a-z]{2}$/.test(sf)) return;
+      const p = location.pathname || '';
+      if (/^\/cn(\/|$)/i.test(p)) {
+        const nextUrl = p.replace(/^\/cn(\/|$)/i, '/' + sf + '$1') + (location.search || '') + (location.hash || '');
+        history.replaceState(history.state, '', nextUrl);
+      }
+    } catch {}
+  };
+  if (savedStorefrontHint && savedStorefrontHint !== 'cn') {
+    replaceCnPathWithStorefront(savedStorefrontHint);
+  }
+  let rewrittenCatalogRequests = 0;
+  let lastApiError = null;
+
+  const isAppleApiUrl = (u) => /^https:\/\/(?:amp-api|api)\.music\.apple\.com\//i.test(String(u || ''));
+
+  const getRewriteStorefront = () => {
+    if (accountStorefront && accountStorefront !== 'cn') return accountStorefront;
+    if (music?.isAuthorized && savedStorefrontHint && savedStorefrontHint !== 'cn') return savedStorefrontHint;
+    return '';
+  };
+
+  const rewriteCatalogUrl = (rawUrl) => {
+    if (typeof rawUrl !== 'string' || !rawUrl) return rawUrl;
+    const sf = getRewriteStorefront();
+    if (!sf) return rawUrl;
+    const re = /^(https:\/\/(?:amp-api|api)\.music\.apple\.com\/v1\/catalog\/)cn(\/|$)/i;
+    if (re.test(rawUrl)) {
+      rewrittenCatalogRequests++;
+      return rawUrl.replace(re, '$1' + sf + '$2');
+    }
+    return rawUrl;
+  };
+
+  try {
+    if (typeof window.fetch === 'function' && !window.fetch.__amSfWrapped) {
+      const origFetch = window.fetch.bind(window);
+      const wrappedFetch = function (input, init) {
+        let targetUrl = '';
+        let fetchArg = input;
+        try {
+          if (typeof input === 'string') {
+            targetUrl = rewriteCatalogUrl(input);
+            if (targetUrl !== input) fetchArg = targetUrl;
+          } else if (typeof URL !== 'undefined' && input instanceof URL) {
+            targetUrl = rewriteCatalogUrl(input.href);
+            if (targetUrl !== input.href) fetchArg = targetUrl;
+          } else if (typeof Request !== 'undefined' && input instanceof Request) {
+            targetUrl = rewriteCatalogUrl(input.url);
+            if (targetUrl !== input.url) {
+              fetchArg = new Request(targetUrl, input);
+            }
+          }
+        } catch {}
+        const p = origFetch(fetchArg, init);
+        if (isAppleApiUrl(targetUrl) && p && typeof p.then === 'function') {
+          return p.then(
+            (res) => {
+              if (res && !res.ok && res.status >= 400) {
+                lastApiError = { url: targetUrl, status: res.status, ts: Date.now() };
+              }
+              return res;
+            },
+            (err) => {
+              lastApiError = { url: targetUrl, error: String(err?.message || err), ts: Date.now() };
+              throw err;
+            }
+          );
+        }
+        return p;
+      };
+      wrappedFetch.__amSfWrapped = true;
+      window.fetch = wrappedFetch;
+    }
+    if (typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype && typeof XMLHttpRequest.prototype.open === 'function' && !XMLHttpRequest.prototype.open.__amSfWrapped) {
+      const origOpen = XMLHttpRequest.prototype.open;
+      const wrappedOpen = function (method, url, ...rest) {
+        try {
+          if (typeof url === 'string') {
+            url = rewriteCatalogUrl(url);
+          } else if (typeof URL !== 'undefined' && url instanceof URL) {
+            const rewritten = rewriteCatalogUrl(url.href);
+            if (rewritten !== url.href) url = rewritten;
+          }
+        } catch {}
+        return origOpen.call(this, method, url, ...rest);
+      };
+      wrappedOpen.__amSfWrapped = true;
+      XMLHttpRequest.prototype.open = wrappedOpen;
+    }
+  } catch {}
   let isSeeking = false;
   let pendingSeekTime = null;
   let isLoadingSong = false;
@@ -180,6 +282,9 @@ public static class BridgeScript
       authorized: !!music?.isAuthorized,
       accountStorefront,
       storefront: getStorefront(music),
+      savedStorefrontHint,
+      rewrittenCatalogRequests,
+      lastApiError,
       previewOnly: music?.previewOnly ?? base.previewOnly ?? null,
       playbackState: music?.playbackState ?? null,
       activeSongId,
@@ -202,14 +307,11 @@ public static class BridgeScript
       if (sf && /^[a-z]{2}$/i.test(sf)) {
         accountStorefront = sf.toLowerCase();
         storefrontFetched = true;
+        savedStorefrontHint = accountStorefront;
+        try { localStorage.setItem('__amBridgeAccountStorefront', accountStorefront); } catch {}
+        replaceCnPathWithStorefront(accountStorefront);
+        try { if (m.storefrontId !== accountStorefront) m.storefrontId = accountStorefront; } catch {}
         sendStatus();
-        const urlSf = (location.pathname || '').split('/').filter(Boolean)[0]?.toLowerCase();
-        const lastRedirectAt = Number(sessionStorage.getItem('__amBridgeSfRedirectAt') || 0);
-        if (urlSf !== accountStorefront && Date.now() - lastRedirectAt > 15000) {
-          sessionStorage.setItem('__amBridgeSfRedirectAt', String(Date.now()));
-          location.href = 'https://beta.music.apple.com/' + accountStorefront + '/home';
-          return;
-        }
         await updateDebugSnapshot();
       }
     } catch {}
@@ -647,6 +749,8 @@ public static class BridgeScript
       if (!m.isAuthorized) {
         accountStorefront = null;
         storefrontFetched = false;
+        savedStorefrontHint = '';
+        try { localStorage.removeItem('__amBridgeAccountStorefront'); } catch {}
       } else {
         refreshAccountStorefront(m);
       }
@@ -849,6 +953,19 @@ public static class BridgeScript
     return true;
   };
 
+  const setQueueWithRetry = async (songId, reqSeq) => {
+    try {
+      await music.setQueue({ song: String(songId), startPlaying: false });
+    } catch (err) {
+      const msg = String(err?.message || err || '');
+      const isTransient = /unable to complete request|failed to fetch|network|timeout|aborted/i.test(msg);
+      if (!isTransient || reqSeq !== playReqSeq || userPaused) throw err;
+      await new Promise((r) => setTimeout(r, 600));
+      if (reqSeq !== playReqSeq || userPaused) throw err;
+      await music.setQueue({ song: String(songId), startPlaying: false });
+    }
+  };
+
   const handlePlaySong = async (cmd) => {
     const songId = cmd.songId != null ? String(cmd.songId) : null;
     if (!music) {
@@ -918,7 +1035,7 @@ public static class BridgeScript
       if (cmd.manualTrackId) {
         try {
           const trackId = String(cmd.manualTrackId);
-          await music.setQueue({ song: trackId, startPlaying: false });
+          await setQueueWithRetry(trackId, reqSeq);
           if (await abortIfStale(reqSeq)) return;
           activeSongId = songId;
           try { music.volume = savedVolume; } catch {}
@@ -989,7 +1106,7 @@ public static class BridgeScript
 
       const { chosen, artistsStr } = result;
 
-      await music.setQueue({ song: String(chosen.id), startPlaying: false });
+      await setQueueWithRetry(String(chosen.id), reqSeq);
       if (await abortIfStale(reqSeq)) return;
       activeSongId = songId;
       try { music.volume = savedVolume; } catch {}
@@ -1396,7 +1513,7 @@ public static class BridgeScript
         if (reqSeq !== playReqSeq) return;
       }
 
-      await music.setQueue({ song: trackId, startPlaying: false });
+      await setQueueWithRetry(trackId, reqSeq);
       if (await abortIfStale(reqSeq)) return;
       activeSongId = targetSongId;
       try { music.volume = savedVolume; } catch {}
@@ -1584,11 +1701,26 @@ public static class BridgeScript
       'Authorization': 'Bearer ' + music.developerToken,
       'Music-User-Token': music.musicUserToken
     };
+    const fetchWithFallback = async (path, init) => {
+      let lastRes = null;
+      let lastErrObj = null;
+      for (const host of ['https://amp-api.music.apple.com', 'https://api.music.apple.com']) {
+        try {
+          const r = await fetch(host + path, init);
+          if (r.ok) return r;
+          lastRes = r;
+        } catch (e) {
+          lastErrObj = e;
+        }
+      }
+      if (lastRes) return lastRes;
+      throw lastErrObj || new Error('Request failed');
+    };
     let libOk = false;
     let rateOk = false;
     let lastErr = '';
     try {
-      const r1 = await fetch('https://api.music.apple.com/v1/me/library?ids[songs]=' + encodeURIComponent(trackId), {
+      const r1 = await fetchWithFallback('/v1/me/library?ids[songs]=' + encodeURIComponent(trackId), {
         method: 'POST',
         headers
       });
@@ -1598,7 +1730,7 @@ public static class BridgeScript
       lastErr += 'library:' + String(e?.message || e) + ' ';
     }
     try {
-      const r2 = await fetch('https://api.music.apple.com/v1/me/ratings/songs/' + encodeURIComponent(trackId), {
+      const r2 = await fetchWithFallback('/v1/me/ratings/songs/' + encodeURIComponent(trackId), {
         method: 'PUT',
         headers: { ...headers, 'Content-Type': 'application/json' },
         body: JSON.stringify({ type: 'rating', attributes: { value: 1 } })
@@ -1791,19 +1923,6 @@ public static class BridgeScript
       }
     } catch {}
   }, 700);
-
-  setInterval(() => {
-    try {
-      if (music?.isAuthorized && storefrontFetched && accountStorefront && accountStorefront !== 'cn') {
-        const urlSf = (location.pathname || '').split('/').filter(Boolean)[0]?.toLowerCase();
-        const lastRedirectAt = Number(sessionStorage.getItem('__amBridgeSfRedirectAt') || 0);
-        if (urlSf === 'cn' && Date.now() - lastRedirectAt > 15000) {
-          sessionStorage.setItem('__amBridgeSfRedirectAt', String(Date.now()));
-          location.href = 'https://beta.music.apple.com/' + accountStorefront + '/home';
-        }
-      }
-    } catch {}
-  }, 4000);
 })();
 """;
 }

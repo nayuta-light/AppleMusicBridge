@@ -38,7 +38,7 @@ public sealed class BridgeForm : Form
     private DateTime _lastAutoRecoverUtc = DateTime.MinValue;
 
     private string GetHomeUrl() =>
-        $"https://beta.music.apple.com/{(IsValidStorefront(_savedStorefront) ? _savedStorefront : "us")}/home";
+        $"https://music.apple.com/{(IsValidStorefront(_savedStorefront) ? _savedStorefront : "us")}/home";
 
     private static bool IsAppleAuthHost(string host)
     {
@@ -280,7 +280,7 @@ public sealed class BridgeForm : Form
             Directory.CreateDirectory(_userDataFolder);
             _hasSavedStorefront = TryLoadSavedStorefront(_userDataFolder, out _savedStorefront);
             Storefront = _savedStorefront;
-            var options = new CoreWebView2EnvironmentOptions("--autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding --disable-features=CalculateNativeWinOcclusion");
+            var options = new CoreWebView2EnvironmentOptions("--autoplay-policy=no-user-gesture-required --disable-background-timer-throttling --disable-renderer-backgrounding --disable-features=CalculateNativeWinOcclusion --disable-quic");
             var env = await CoreWebView2Environment.CreateAsync(null, _userDataFolder, options);
 
             await _webView.EnsureCoreWebView2Async(env);
@@ -308,17 +308,8 @@ public sealed class BridgeForm : Form
                     UpdateStatusLabel($"已拦截外部页面跳转: {uri.Host}");
                     return;
                 }
-                if (_hasSavedStorefront && IsMusicHost(uri.Host) && IsValidStorefront(_savedStorefront) &&
-                    !_savedStorefront.Equals("cn", StringComparison.OrdinalIgnoreCase))
-                {
-                    var seg = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
-                    if (seg != null && seg.Equals("cn", StringComparison.OrdinalIgnoreCase))
-                    {
-                        ev.Cancel = true;
-                        UpdateStatusLabel($"已阻止跳回国区，返回 {_savedStorefront}");
-                        core.Navigate(GetHomeUrl());
-                    }
-                }
+                // Allow music.apple.com/cn/... to load as the MusicKit host shell on China direct IP;
+                // BridgeScript.cs rewrites /v1/catalog/cn/ API requests to the user's real account storefront.
             };
             core.NewWindowRequested += (_, ev) =>
             {
@@ -349,6 +340,12 @@ public sealed class BridgeForm : Form
             };
             core.WebMessageReceived += OnCoreWebMessageReceived;
 
+            if (_hasSavedStorefront && IsValidStorefront(_savedStorefront) &&
+                !_savedStorefront.Equals("cn", StringComparison.OrdinalIgnoreCase))
+            {
+                await core.AddScriptToExecuteOnDocumentCreatedAsync(
+                    $"window.__amBridgeSavedStorefront = '{_savedStorefront.ToLowerInvariant()}';");
+            }
             await core.AddScriptToExecuteOnDocumentCreatedAsync(BridgeScript.Js);
             core.Navigate(GetHomeUrl());
         }

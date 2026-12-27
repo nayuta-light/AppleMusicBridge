@@ -20,7 +20,7 @@ internal static class Program
 {
     private const string MutexName = @"Local\AppleMusicNCMBridge_v1";
     private const string BaseUrl = "http://127.0.0.1:19688";
-    private const string BridgeVersion = "1.0.5";
+    private const string BridgeVersion = "1.0.6";
 
     private static readonly HttpClient SharedHttp = new(new SocketsHttpHandler
     {
